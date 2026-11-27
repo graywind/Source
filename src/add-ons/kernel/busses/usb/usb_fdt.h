@@ -11,6 +11,7 @@
 
 
 #include <bus/FDT.h>
+#include <driver_settings.h>
 #include <KernelExport.h>
 
 #include <string.h>
@@ -72,10 +73,23 @@ usb_fdt_has_compatible(fdt_device_module_info* module, fdt_device* dev,
 #define DWC3_GCTL			0xc110
 #define DWC3_GCTL_PRTCAPDIR_HOST	(1 << 12)
 #define DWC3_GCTL_PRTCAPDIR_MASK	(3 << 12)
+#define DWC3_GUCTL1			0xc11c
+#define DWC3_GUCTL1_SKIP_TX_IPGAP	(1 << 28)
+#define DWC3_GSNPSID			0xc120
+#define DWC3_GUCTL			0xc12c
+#define DWC3_GUCTL_HOST_AUTO_RETRY	(1 << 14)
+#define DWC3_GHWPARAMS0			0xc140
 #define DWC3_GUSB2PHYCFG(n)		(0xc200 + (n) * 4)
 #define DWC3_GUSB2PHYCFG_SUSPHY		(1 << 6)
+#define DWC3_GUSB2PHYCFG_UTMI_16BIT	(1 << 3)
+#define DWC3_GUSB2PHYCFG_ULPI		(1 << 4)
+#define DWC3_GUSB2PHYCFG_LPM		(1 << 8)
+#define DWC3_GUSB2PHYCFG_TURNAROUND_MASK (0x1f << 10)
+#define DWC3_GUSB2PHYCFG_TURNAROUND_16BIT (5 << 10)
+#define DWC3_GUSB2PHYCFG_FREECLK	(1 << 30)
 #define DWC3_GUSB3PIPECTL(n)		(0xc2c0 + (n) * 4)
 #define DWC3_GUSB3PIPECTL_SUSPHY	(1 << 17)
+#define DWC3_GUSB3PIPECTL_DELAY_P1	(1 << 18)
 
 
 static inline bool
@@ -99,6 +113,30 @@ usb_rk3399_usb_power(void* gpio, uint32 pin)
 }
 
 
+// The Type-C rail is normally switched by the FUSB302 role controller, which
+// this kernel does not drive. Driving it ourselves makes the board a second
+// power source when a self-powered dock is attached, so it stays off unless
+// the kernel settings file asks for it:
+//
+//	usb_type_c_vbus 1
+static inline bool
+usb_rk3399_type_c_vbus_enabled()
+{
+	static int enabled = -1;
+	if (enabled >= 0)
+		return enabled != 0;
+
+	void* settings = load_driver_settings("kernel");
+	enabled = settings != NULL
+		&& get_driver_boolean_parameter(settings, "usb_type_c_vbus", false,
+			true) ? 1 : 0;
+	if (settings != NULL)
+		unload_driver_settings(settings);
+
+	return enabled != 0;
+}
+
+
 static inline void
 usb_rk3399_usb_power_on(void)
 {
@@ -107,13 +145,17 @@ usb_rk3399_usb_power_on(void)
 	static const struct {
 		phys_addr_t	base;
 		uint32		pin;
+		bool		roleControlled;
 	} banks[] = {
-		{ RK3399_GPIO1_BASE, RK3399_GPIO1_VCC5V0_USB },
-		{ RK3399_GPIO1_BASE, RK3399_GPIO1_VBUS_5VOUT },
-		{ RK3399_GPIO4_BASE, RK3399_GPIO4_VCC5V0_OTG }
+		{ RK3399_GPIO1_BASE, RK3399_GPIO1_VCC5V0_USB, false },
+		{ RK3399_GPIO1_BASE, RK3399_GPIO1_VBUS_5VOUT, true },
+		{ RK3399_GPIO4_BASE, RK3399_GPIO4_VCC5V0_OTG, false }
 	};
 
 	for (uint32 i = 0; i < B_COUNT_OF(banks); i++) {
+		if (banks[i].roleControlled && !usb_rk3399_type_c_vbus_enabled())
+			continue;
+
 		void* gpio = NULL;
 		if (map_physical_memory("rk3399 usb power", banks[i].base, 0x1000,
 				B_ANY_KERNEL_ADDRESS,
@@ -122,6 +164,11 @@ usb_rk3399_usb_power_on(void)
 			continue;
 		}
 		usb_rk3399_usb_power(gpio, banks[i].pin);
+	}
+
+	if (usb_rk3399_type_c_vbus_enabled()) {
+		TRACE_MODULE_ALWAYS("rk3399: forcing Type-C VBUS on "
+			"(usb_type_c_vbus=1)\n");
 	}
 }
 
@@ -155,8 +202,10 @@ usb_rk3399_usb2phy_power_on(void)
 }
 
 
-// Put the DWC3 wrapper into host mode and keep both PHYs out of suspend,
-// as dwc3_core_init() does before the xHCI block is started.
+// Put the DWC3 wrapper into host mode and configure its PHY interfaces, as
+// the reference glue does before the xHCI block is started. The fields and
+// quirks are the ones the board's device tree asks for: 16-bit UTMI+, no LPM,
+// no free-running clock, RX detection left enabled, no P1 delay.
 static inline void
 usb_rk3399_dwc3_init(phys_addr_t address, uint64 length)
 {
@@ -171,12 +220,36 @@ usb_rk3399_dwc3_init(phys_addr_t address, uint64 length)
 	}
 
 	uint32* gctl = (uint32*)((addr_t)wrapper + DWC3_GCTL);
+	uint32* guctl = (uint32*)((addr_t)wrapper + DWC3_GUCTL);
+	uint32* guctl1 = (uint32*)((addr_t)wrapper + DWC3_GUCTL1);
 	uint32* usb2phycfg = (uint32*)((addr_t)wrapper + DWC3_GUSB2PHYCFG(0));
 	uint32* usb3pipectl = (uint32*)((addr_t)wrapper + DWC3_GUSB3PIPECTL(0));
 
+	uint32 config = *usb2phycfg;
+	config &= ~(DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ULPI
+		| DWC3_GUSB2PHYCFG_LPM | DWC3_GUSB2PHYCFG_FREECLK
+		| DWC3_GUSB2PHYCFG_TURNAROUND_MASK);
+	config |= DWC3_GUSB2PHYCFG_UTMI_16BIT
+		| DWC3_GUSB2PHYCFG_TURNAROUND_16BIT;
+	*usb2phycfg = config;
+
+	*usb3pipectl &= ~(DWC3_GUSB3PIPECTL_SUSPHY
+		| DWC3_GUSB3PIPECTL_DELAY_P1);
+
+	*guctl |= DWC3_GUCTL_HOST_AUTO_RETRY;
+	*guctl1 |= DWC3_GUCTL1_SKIP_TX_IPGAP;
+
 	*gctl = (*gctl & ~DWC3_GCTL_PRTCAPDIR_MASK) | DWC3_GCTL_PRTCAPDIR_HOST;
-	*usb2phycfg &= ~DWC3_GUSB2PHYCFG_SUSPHY;
-	*usb3pipectl &= ~DWC3_GUSB3PIPECTL_SUSPHY;
+
+	// One line per controller for bring-up: the IP ID and the state the
+	// firmware left the PHY interfaces in.
+	TRACE_MODULE_ALWAYS("rk3399: %#lx GSNPSID %#08" B_PRIx32
+		" GHWPARAMS0 %#08" B_PRIx32 " GCTL %#08" B_PRIx32
+		" GUSB2PHYCFG %#08" B_PRIx32 " GUSB3PIPECTL %#08" B_PRIx32 "\n",
+		(ulong)address,
+		*(uint32*)((addr_t)wrapper + DWC3_GSNPSID),
+		*(uint32*)((addr_t)wrapper + DWC3_GHWPARAMS0),
+		*gctl, *usb2phycfg, *usb3pipectl);
 }
 
 
