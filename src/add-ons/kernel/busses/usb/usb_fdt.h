@@ -81,11 +81,8 @@ usb_fdt_has_compatible(fdt_device_module_info* module, fdt_device* dev,
 #define DWC3_GHWPARAMS0			0xc140
 #define DWC3_GUSB2PHYCFG(n)		(0xc200 + (n) * 4)
 #define DWC3_GUSB2PHYCFG_SUSPHY		(1 << 6)
-#define DWC3_GUSB2PHYCFG_UTMI_16BIT	(1 << 3)
 #define DWC3_GUSB2PHYCFG_ULPI		(1 << 4)
 #define DWC3_GUSB2PHYCFG_LPM		(1 << 8)
-#define DWC3_GUSB2PHYCFG_TURNAROUND_MASK (0x1f << 10)
-#define DWC3_GUSB2PHYCFG_TURNAROUND_16BIT (5 << 10)
 #define DWC3_GUSB2PHYCFG_FREECLK	(1 << 30)
 #define DWC3_GUSB3PIPECTL(n)		(0xc2c0 + (n) * 4)
 #define DWC3_GUSB3PIPECTL_SUSPHY	(1 << 17)
@@ -203,9 +200,11 @@ usb_rk3399_usb2phy_power_on(void)
 
 
 // Put the DWC3 wrapper into host mode and configure its PHY interfaces, as
-// the reference glue does before the xHCI block is started. The fields and
-// quirks are the ones the board's device tree asks for: 16-bit UTMI+, no LPM,
-// no free-running clock, RX detection left enabled, no P1 delay.
+// the reference glue does before the xHCI block is started. The UTMI width and
+// turnaround fields are left as the firmware set them: overriding them with
+// the device tree's "utmi_wide" values preceded the first bulk-transfer CRC
+// errors seen through the USB-C dock, while the firmware's own values carried
+// a USB stick for days. The log line records what was in effect.
 static inline void
 usb_rk3399_dwc3_init(phys_addr_t address, uint64 length)
 {
@@ -227,10 +226,7 @@ usb_rk3399_dwc3_init(phys_addr_t address, uint64 length)
 
 	uint32 config = *usb2phycfg;
 	config &= ~(DWC3_GUSB2PHYCFG_SUSPHY | DWC3_GUSB2PHYCFG_ULPI
-		| DWC3_GUSB2PHYCFG_LPM | DWC3_GUSB2PHYCFG_FREECLK
-		| DWC3_GUSB2PHYCFG_TURNAROUND_MASK);
-	config |= DWC3_GUSB2PHYCFG_UTMI_16BIT
-		| DWC3_GUSB2PHYCFG_TURNAROUND_16BIT;
+		| DWC3_GUSB2PHYCFG_LPM | DWC3_GUSB2PHYCFG_FREECLK);
 	*usb2phycfg = config;
 
 	*usb3pipectl &= ~(DWC3_GUSB3PIPECTL_SUSPHY
