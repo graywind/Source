@@ -32,6 +32,14 @@ typedef struct usb_device_request usb_device_request_t;
 #define HAIKU_USB_REQTYPE_DEVICE_OUT			0x00
 #define HAIKU_USB_REQTYPE_VENDOR				0x40
 
+/* FreeBSD standard request codes (USB 2.0, section 9.4) */
+#define UR_GET_STATUS			0x00
+#define UR_CLEAR_FEATURE		0x01
+#define UR_SET_FEATURE			0x03
+#define UR_SET_ADDRESS			0x05
+#define UR_GET_DESCRIPTOR		0x06
+#define UR_SET_DESCRIPTOR		0x07
+
 /* FreeBSD request types */
 #define UT_READ_VENDOR_DEVICE	(HAIKU_USB_REQTYPE_DEVICE_IN | HAIKU_USB_REQTYPE_VENDOR)
 #define UT_WRITE_VENDOR_DEVICE	(HAIKU_USB_REQTYPE_DEVICE_OUT | HAIKU_USB_REQTYPE_VENDOR)
