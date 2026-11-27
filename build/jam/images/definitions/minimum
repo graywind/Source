@@ -334,6 +334,7 @@ SYSTEM_ADD_ONS_DRIVERS_NET = [ FFilterByBuildFeatures
 		sis19x
 		sis900
 		syskonnect
+		ure
 		via_rhine
 		vmxnet
 		vt612x
