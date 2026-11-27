@@ -18,6 +18,7 @@ HaikuSubInclude atheros81xx ;
 HaikuSubInclude atheros813x ;
 HaikuSubInclude attansic_l1 ;
 HaikuSubInclude attansic_l2 ;
+HaikuSubInclude ure ;
 HaikuSubInclude broadcom570x ;
 HaikuSubInclude broadcom440x ;
 HaikuSubInclude dec21xxx ;
