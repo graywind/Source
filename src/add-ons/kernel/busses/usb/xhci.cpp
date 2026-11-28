@@ -433,6 +433,11 @@ init_device(device_node* node, void** device_cookie)
 	pci_info *pciInfo = &bus->pciinfo;
 	pci->get_pci_info(device, pciInfo);
 
+	// PCI xHCI controllers (QEMU's qemu-xhci among them) show the same
+	// stale-TRB/prefetch behaviour as the VL805 and the DWC3: pad the TRB
+	// arrays for them too.
+	bus->trb_prefetch_quirk = true;
+
 	*device_cookie = bus;
 	return B_OK;
 }
