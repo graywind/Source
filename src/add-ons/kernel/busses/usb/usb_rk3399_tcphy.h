@@ -151,14 +151,19 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// SCLK_UPHY0_TCPDPHY_REF (gate bit 4) and SCLK_UPHY0_TCPDCORE (bit 5).
 	regs[RK3399_CRU_CLKGATE_CON(13) / 4] = ((1u << 4) | (1u << 5)) << 16;
 
-	// SCLK_UPHY0_TCPDCORE = CPLL / 16 = 50 MHz: mux bits 7:6 = CPLL, divider
-	// bits 4:0 = 15.
-	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0xdfu << 16) | (2u << 6) | 15;
+	// CLKSEL_CON(64) carries both Type-C PHY clocks: SCLK_UPHY0_TCPDPHY_REF
+	// (mux bit 15 = xin24m, divider bits 12:8 = 0, so 24 MHz) and
+	// SCLK_UPHY0_TCPDCORE (mux bits 7:6 = CPLL, divider bits 4:0 = 15, so
+	// 50 MHz from an 800 MHz CPLL). The reference must be the 24 MHz crystal:
+	// the PHY PLL cannot lock off the 32 kHz alternative.
+	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0x9fdfu << 16) | (2u << 6) | 15;
 
-	// Release the register interface's reset.
+	// Release the register interface's reset and let it settle before the
+	// PHY registers are touched.
 	regs[RK3399_CRU_SOFTRST_CON(20) / 4] = (1u << (12 + 16));
 
 	delete_area(area);
+	snooze(1000);
 
 	// Let the core drive USB3 and the PHY use its SuperSpeed lanes.
 	status = usb_rk3399_map(grfBase, 0x10000, &regs, &area);
@@ -225,6 +230,10 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// exists.
 	regs[TCPHY_PMA_LANE_CFG / 4] = TCPHY_PIN_ASSIGN_D_F;
 	regs[TCPHY_DP_MODE_CTL / 4] = TCPHY_DP_MODE_ENTER_A2;
+
+	TRACE_MODULE_ALWAYS("tcphy: CMN_CTRL1 %#08" B_PRIx32 " lane cfg %#08"
+		B_PRIx32 "\n", regs[TCPHY_PMA_CMN_CTRL1 / 4],
+		regs[TCPHY_PMA_LANE_CFG / 4]);
 
 	bool ready = false;
 	for (int i = 0; i < 10000; i++) {
