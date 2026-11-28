@@ -25,6 +25,7 @@
 #include <condition_variable.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <vm/vm.h>
 
 #include "IORequest.h"
 #include "mmc.h"
@@ -821,19 +822,34 @@ DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 	if (status != B_OK)
 		return status;
 
-	// The IDMAC does not snoop the CPU caches. Drop any stale lines covering
-	// the buffers so the controller's view of memory is what it acts on, and
-	// the CPU refetches what it reads back. The vectors are known here only
-	// by physical address, so map each one briefly.
+	// The IDMAC does not snoop the CPU caches. Clean and invalidate the
+	// buffers so the controller's view of memory is what it acts on, and the
+	// CPU refetches what it reads back. The vectors are known here only by
+	// physical address; go through the kernel's physical memory map, which is
+	// cacheable. A temporary map_physical_memory() area would be uncached, and
+	// cache maintenance on an uncached alias does not reliably reach the lines
+	// of the buffer's real mapping.
 	for (uint32 i = 0; i < operation->VecCount(); i++) {
 		const generic_io_vec& vec = operation->Vecs()[i];
-		void* mapped = NULL;
-		area_id area = map_physical_memory("dw_mmc dma buffer",
-			(phys_addr_t)vec.base, (size_t)vec.length, B_ANY_KERNEL_ADDRESS,
-			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
-		if (area >= B_OK) {
-			clean_invalidate_dcache(mapped, vec.length);
-			delete_area(area);
+		phys_addr_t address = (phys_addr_t)vec.base;
+		size_t left = vec.length;
+		while (left > 0) {
+			phys_addr_t page = address & ~(phys_addr_t)(B_PAGE_SIZE - 1);
+			size_t pageOffset = address - page;
+			size_t chunk = B_PAGE_SIZE - pageOffset;
+			if (chunk > left)
+				chunk = left;
+
+			addr_t virtualPage;
+			void* handle;
+			if (vm_get_physical_page(page, &virtualPage, &handle) == B_OK) {
+				clean_invalidate_dcache(
+					(void*)(virtualPage + pageOffset), chunk);
+				vm_put_physical_page(virtualPage, handle);
+			}
+
+			address += chunk;
+			left -= chunk;
 		}
 	}
 
