@@ -126,6 +126,38 @@
 #define TCPHY_TX_DIAG_TX_DRV(lane)	((0x41e1 | ((lane) << 9)) << 2)
 
 
+// Rate of an RK3399 CRU PLL from its registers, per the field layout the
+// clock drivers use: con0 fbdiv, con1 refdiv/postdiv1/postdiv2, con2 fracdiv,
+// con3 dsmpd. A zero postdiv means divide by one.
+static inline uint32
+usb_rk3399_pll_rate(volatile uint32* cru, uint32 offset)
+{
+	uint32 con0 = cru[offset / 4];
+	uint32 con1 = cru[(offset + 4) / 4];
+	uint32 con2 = cru[(offset + 8) / 4];
+	uint32 con3 = cru[(offset + 12) / 4];
+
+	uint32 fbdiv = con0 & 0xfff;
+	uint32 postdiv1 = (con1 >> 12) & 7;
+	uint32 postdiv2 = (con1 >> 6) & 7;
+	uint32 refdiv = con1 & 0x3f;
+	uint32 frac = con2 & 0xffffff;
+	bool dsmpd = (con3 & (1 << 12)) != 0;
+
+	if (postdiv1 == 0)
+		postdiv1 = 1;
+	if (postdiv2 == 0)
+		postdiv2 = 1;
+	if (refdiv == 0)
+		refdiv = 1;
+
+	uint64 vco = (uint64)24000000 * fbdiv / refdiv;
+	if (!dsmpd)
+		vco += (24000000ull * frac) >> 24;
+
+	return (uint32)(vco / postdiv1 / postdiv2);
+}
+
 // Order writes between different peripheral regions. Uncached mappings post
 // their stores, and arm64 does not order them across devices; without this the
 // PHY reset could be released before its configuration reached the PHY.
@@ -274,14 +306,44 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 
 	// CLKSEL_CON(64) carries both Type-C PHY clocks: SCLK_UPHY0_TCPDPHY_REF
 	// (mux bit 15 = xin24m, divider bits 12:8 = 0, so 24 MHz) and
-	// SCLK_UPHY0_TCPDCORE (mux bits 7:6 = CPLL, divider bits 4:0 = 15, so
-	// 50 MHz from an 800 MHz CPLL). The reference must be the 24 MHz crystal:
-	// the PHY PLL cannot lock off the 32 kHz alternative.
-	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0x9fdfu << 16) | (2u << 6) | 15;
-	TRACE_MODULE_ALWAYS("tcphy: CLKSEL_CON(64) %#08" B_PRIx32
-		" CPLL %#08" B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32 " %#08"
-		B_PRIx32 "\n", regs[RK3399_CRU_CLKSEL_CON(64) / 4],
-		regs[0x60 / 4], regs[0x64 / 4], regs[0x68 / 4], regs[0x6c / 4]);
+	// SCLK_UPHY0_TCPDCORE. The reference must be the 24 MHz crystal: the PHY
+	// PLL cannot lock off the 32 kHz alternative. For the core clock the
+	// state machine expects 50 MHz; pick the source and divider closest to
+	// it. The working board runs from an 800 MHz CPLL (/16), while this
+	// firmware leaves CPLL at 768.6 MHz and GPLL can be a better match;
+	// reprogramming CPLL would disturb the clocks it feeds.
+	uint32 cpllRate = usb_rk3399_pll_rate(regs, 0x60);
+	uint32 gpllRate = usb_rk3399_pll_rate(regs, 0x80);
+
+	uint32 bestMux = 2, bestDiv = 15, bestError = 0xffffffff;
+	const struct { uint32 mux; uint32 rate; } sources[] = {
+		{ 2, cpllRate }, { 3, gpllRate }
+	};
+	for (uint32 i = 0; i < B_COUNT_OF(sources); i++) {
+		if (sources[i].rate < 48000000 || sources[i].rate > 1600000000)
+			continue;
+		uint32 divisor = (sources[i].rate + 25000000) / 50000000;
+		if (divisor < 1)
+			divisor = 1;
+		if (divisor > 32)
+			divisor = 32;
+		uint32 actual = sources[i].rate / divisor;
+		uint32 error = actual > 50000000 ? actual - 50000000
+			: 50000000 - actual;
+		if (error < bestError) {
+			bestError = error;
+			bestMux = sources[i].mux;
+			bestDiv = divisor - 1;
+		}
+	}
+
+	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0x9fdfu << 16)
+		| (bestMux << 6) | bestDiv;
+	TRACE_MODULE_ALWAYS("tcphy: cpll %" B_PRIu32 " gpll %" B_PRIu32
+		" core %" B_PRIu32 " Hz, CLKSEL_CON(64) %#08" B_PRIx32 "\n",
+		cpllRate, gpllRate,
+		(bestMux == 2 ? cpllRate : gpllRate) / (bestDiv + 1),
+		regs[RK3399_CRU_CLKSEL_CON(64) / 4]);
 
 	// Release the register interface's reset and let it settle before the
 	// PHY registers are touched.
