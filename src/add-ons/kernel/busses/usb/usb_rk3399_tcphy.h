@@ -85,6 +85,46 @@
 #define TCPHY_RX_REE_CTRL_DATA_MASK(lane)	((0x81bb | ((lane) << 9)) << 2)
 #define TCPHY_RX_DIAG_SIGDET_TUNE(lane)		((0x81dc | ((lane) << 9)) << 2)
 
+// PLL1 (the DisplayPort half of the common block) and the DP lane registers.
+// Linux configures both even in USB3-only mode, and the PHY only reports its
+// common block ready afterwards on this board.
+#define TCPHY_DP_CLK_CTL		(0xc009 << 2)
+#define TCPHY_PLLSM1_USER_DEF_CTRL	(0x37 << 2)
+#define TCPHY_CMN_PLL1_VCOCAL_START	(0xa1 << 2)
+#define TCPHY_CMN_PLL1_VCOCAL_INIT	(0xa4 << 2)
+#define TCPHY_CMN_PLL1_VCOCAL_ITER	(0xa5 << 2)
+#define TCPHY_CMN_PLL1_INTDIV		(0xb4 << 2)
+#define TCPHY_CMN_PLL1_FRACDIV		(0xb5 << 2)
+#define TCPHY_CMN_PLL1_HIGH_THR		(0xb6 << 2)
+#define TCPHY_CMN_PLL1_DSM_DIAG		(0xb7 << 2)
+#define TCPHY_CMN_PLL1_SS_CTRL1		(0xb8 << 2)
+#define TCPHY_CMN_PLL1_SS_CTRL2		(0xb9 << 2)
+#define TCPHY_CMN_DIAG_PLL1_FBH_OVRD	(0x1d0 << 2)
+#define TCPHY_CMN_DIAG_PLL1_FBL_OVRD	(0x1d1 << 2)
+#define TCPHY_CMN_DIAG_PLL1_OVRD	(0x1d2 << 2)
+#define TCPHY_CMN_DIAG_PLL1_V2I_TUNE	(0x1d5 << 2)
+#define TCPHY_CMN_DIAG_PLL1_CP_TUNE	(0x1d6 << 2)
+#define TCPHY_CMN_DIAG_PLL1_LF_PROG	(0x1d7 << 2)
+#define TCPHY_CMN_DIAG_PLL1_PTATIS_TUNE1 (0x1d8 << 2)
+#define TCPHY_CMN_DIAG_PLL1_PTATIS_TUNE2 (0x1d9 << 2)
+#define TCPHY_CMN_DIAG_PLL1_INCLK_CTRL	(0x1da << 2)
+
+#define TCPHY_XCVR_PSM_RCTRL(lane)	((0x4001 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_CAL_SCLR_MULT(lane)	((0x4047 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_CPOST_MULT_00(lane)	((0x404c | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_CPOST_MULT_01(lane)	((0x404d | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_CPOST_MULT_10(lane)	((0x404e | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_CPOST_MULT_11(lane)	((0x404f | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_001(lane)	((0x4051 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_010(lane)	((0x4052 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_011(lane)	((0x4053 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_100(lane)	((0x4054 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_101(lane)	((0x4055 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_110(lane)	((0x4056 | ((lane) << 9)) << 2)
+#define TCPHY_TX_TXCC_MGNFS_MULT_111(lane)	((0x4057 | ((lane) << 9)) << 2)
+#define TCPHY_XCVR_DIAG_PLLDRC_CTRL(lane)	((0x40e0 | ((lane) << 9)) << 2)
+#define TCPHY_TX_DIAG_TX_DRV(lane)	((0x41e1 | ((lane) << 9)) << 2)
+
 
 static inline status_t
 usb_rk3399_map(phys_addr_t base, size_t size, volatile uint32** _regs,
@@ -100,6 +140,69 @@ usb_rk3399_map(phys_addr_t base, size_t size, volatile uint32** _regs,
 	*_regs = (volatile uint32*)address;
 	*_area = area;
 	return B_OK;
+}
+
+
+/*!	PLL1 and the DP lanes: the common block only comes up once both halves
+	are configured, even when only USB3 is wanted.
+*/
+static inline void
+usb_rk3399_tcphy_cfg_dp_pll(volatile uint32* phy)
+{
+	// PLL clock and PLL enable, RBR data rate.
+	phy[TCPHY_DP_CLK_CTL / 4] = 0x2405;
+
+	phy[TCPHY_CMN_PLL1_VCOCAL_INIT / 4] = 0xf0;
+	phy[TCPHY_CMN_PLL1_VCOCAL_ITER / 4] = 0x18;
+	phy[TCPHY_CMN_PLL1_VCOCAL_START / 4] = 0x30b9;
+	phy[TCPHY_CMN_PLL1_INTDIV / 4] = 0x21c;
+	phy[TCPHY_CMN_PLL1_FRACDIV / 4] = 0;
+	phy[TCPHY_CMN_PLL1_HIGH_THR / 4] = 0x5;
+	phy[TCPHY_CMN_PLL1_SS_CTRL1 / 4] = 0x35;
+	phy[TCPHY_CMN_PLL1_SS_CTRL2 / 4] = 0x7f1e;
+	phy[TCPHY_CMN_PLL1_DSM_DIAG / 4] = 0x20;
+	phy[TCPHY_PLLSM1_USER_DEF_CTRL / 4] = 0;
+	phy[TCPHY_CMN_DIAG_PLL1_OVRD / 4] = 0;
+	phy[TCPHY_CMN_DIAG_PLL1_FBH_OVRD / 4] = 0;
+	phy[TCPHY_CMN_DIAG_PLL1_FBL_OVRD / 4] = 0;
+	phy[TCPHY_CMN_DIAG_PLL1_V2I_TUNE / 4] = 0x6;
+	phy[TCPHY_CMN_DIAG_PLL1_CP_TUNE / 4] = 0x45;
+	phy[TCPHY_CMN_DIAG_PLL1_LF_PROG / 4] = 0x8;
+	phy[TCPHY_CMN_DIAG_PLL1_PTATIS_TUNE1 / 4] = 0x100;
+	phy[TCPHY_CMN_DIAG_PLL1_PTATIS_TUNE2 / 4] = 0x7;
+	phy[TCPHY_CMN_DIAG_PLL1_INCLK_CTRL / 4] = 0x4;
+}
+
+
+// Park a lane on the DP side; USB3-only mode still configures the spare lanes.
+static inline void
+usb_rk3399_tcphy_cfg_dp_lane(volatile uint32* phy, uint32 lane)
+{
+	phy[TCPHY_XCVR_PSM_RCTRL(lane) / 4] = 0xbefc;
+	phy[TCPHY_TX_PSC_A0(lane) / 4] = 0x6799;
+	phy[TCPHY_TX_PSC_A1(lane) / 4] = 0x6798;
+	phy[TCPHY_TX_PSC_A2(lane) / 4] = 0x98;
+	phy[TCPHY_TX_PSC_A3(lane) / 4] = 0x98;
+
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_000(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_001(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_010(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_011(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_100(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_101(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_110(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_MGNFS_MULT_111(lane) / 4] = 0;
+
+	phy[TCPHY_TX_TXCC_CPOST_MULT_10(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_CPOST_MULT_01(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_CPOST_MULT_00(lane) / 4] = 0;
+	phy[TCPHY_TX_TXCC_CPOST_MULT_11(lane) / 4] = 0;
+
+	phy[TCPHY_TX_TXCC_CAL_SCLR_MULT(lane) / 4] = 0x128;
+	phy[TCPHY_TX_DIAG_TX_DRV(lane) / 4] = 0x400;
+
+	uint32 value = phy[TCPHY_XCVR_DIAG_PLLDRC_CTRL(lane) / 4];
+	phy[TCPHY_XCVR_DIAG_PLLDRC_CTRL(lane) / 4] = (value & 0x8fff) | 0x6000;
 }
 
 
@@ -175,6 +278,8 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 		return status;
 	regs[RK3399_GRF_USB3PHY_CON0(0) / 4] = RK3399_USB3PHY_CON0_USB2_ONLY << 16;
 	regs[RK3399_GRF_USB3OTG_CON1(0) / 4] = RK3399_USB3OTG_CON1_U3_DIS << 16;
+	// Connector direction: normal orientation (bit 0 of 0xe580).
+	regs[RK3399_GRF_USB3PHY_CON0(0) / 4] |= (1u << 16);
 	delete_area(area);
 
 	status = usb_rk3399_map(RK3399_TCPHY0_BASE, RK3399_TCPHY0_SIZE, &regs,
@@ -210,6 +315,8 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	regs[TCPHY_CMN_DIAG_PLL0_CP_TUNE / 4] = 0x45;
 	regs[TCPHY_CMN_DIAG_PLL0_LF_PROG / 4] = 0x8;
 
+	usb_rk3399_tcphy_cfg_dp_pll(regs);
+
 	// Transmit and receive lanes.
 	regs[TCPHY_TX_PSC_A0(0) / 4] = 0x7799;
 	regs[TCPHY_TX_PSC_A1(0) / 4] = 0x7798;
@@ -228,6 +335,9 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	regs[TCPHY_RX_DIAG_SIGDET_TUNE(1) / 4] = 0x1004;
 	regs[TCPHY_RX_PSC_RDY(1) / 4] = 0x2010;
 	regs[TCPHY_XCVR_DIAG_BIDI_CTRL(1) / 4] = 0xfb;
+
+	usb_rk3399_tcphy_cfg_dp_lane(regs, 2);
+	usb_rk3399_tcphy_cfg_dp_lane(regs, 3);
 
 	// Pin assignment D/F. This is a fixed lane mapping, so SuperSpeed works
 	// with the plug in that orientation only until an orientation switch
