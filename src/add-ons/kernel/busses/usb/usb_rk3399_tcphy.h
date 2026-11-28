@@ -442,9 +442,21 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	regs[TCPHY_DP_MODE_CTL / 4] = TCPHY_DP_MODE_ENTER_A2;
 	usb_rk3399_mmio_barrier();
 
-	TRACE_MODULE_ALWAYS("tcphy: CMN_CTRL1 %#08" B_PRIx32 " lane cfg %#08"
-		B_PRIx32 "\n", regs[TCPHY_PMA_CMN_CTRL1 / 4],
-		regs[TCPHY_PMA_LANE_CFG / 4]);
+	// Release the PHY core so its PLL and state machine can start, then poll
+	// the common ready bit. The pipe stays in reset until afterwards.
+	delete_area(area);
+
+	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
+	if (status != B_OK)
+		return status;
+	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (5 + 16));
+	usb_rk3399_mmio_barrier();
+	delete_area(area);
+
+	status = usb_rk3399_map(RK3399_TCPHY0_BASE, RK3399_TCPHY0_SIZE, &regs,
+		&area);
+	if (status != B_OK)
+		return status;
 
 	bool ready = false;
 	for (int i = 0; i < 10000; i++) {
@@ -457,23 +469,27 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	}
 
 	// The working state has bandgap 0x3 and both PLL state machines at 0x64.
-	TRACE_MODULE_ALWAYS("tcphy: bandgap %#08" B_PRIx32 " pllsm0 %#08"
-		B_PRIx32 " pllsm1 %#08" B_PRIx32 "\n",
-		regs[0x84 / 4], regs[0xb0 / 4], regs[0xd0 / 4]);
+	TRACE_MODULE_ALWAYS("tcphy: CMN_CTRL1 %#08" B_PRIx32 " bandgap %#08"
+		B_PRIx32 " pllsm0 %#08" B_PRIx32 " pllsm1 %#08" B_PRIx32 "\n",
+		regs[TCPHY_PMA_CMN_CTRL1 / 4], regs[0x84 / 4], regs[0xb0 / 4],
+		regs[0xd0 / 4]);
 	delete_area(area);
 
 	if (!ready) {
-		TRACE_MODULE_ERROR("tcphy: PLL did not lock\n");
+		TRACE_MODULE_ERROR("tcphy: common block did not become ready\n");
+		// Back to the reset state the error path leaves behind.
+		status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
+		if (status == B_OK) {
+			regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (5 + 16)) | (1u << 5);
+			regs[RK3399_CRU_SOFTRST_CON(20) / 4]
+				= (1u << (12 + 16)) | (1u << 12);
+			usb_rk3399_mmio_barrier();
+			delete_area(area);
+		}
 		return B_TIMED_OUT;
 	}
 
-	// Release the PHY core, then its pipe.
-	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
-	if (status != B_OK)
-		return status;
-	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (5 + 16));
-	delete_area(area);
-
+	// Release the pipe.
 	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
 	if (status != B_OK)
 		return status;
