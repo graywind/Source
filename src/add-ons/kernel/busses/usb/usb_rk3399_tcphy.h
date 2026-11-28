@@ -271,6 +271,7 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// register; the register interface needs both.
 	regs[RK3399_CRU_CLKGATE_CON(21) / 4] = ((1u << 5) | (1u << 6)) << 16;
 
+
 	// CLKSEL_CON(64) carries both Type-C PHY clocks: SCLK_UPHY0_TCPDPHY_REF
 	// (mux bit 15 = xin24m, divider bits 12:8 = 0, so 24 MHz) and
 	// SCLK_UPHY0_TCPDCORE (mux bits 7:6 = CPLL, divider bits 4:0 = 15, so
@@ -285,6 +286,13 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// Release the register interface's reset and let it settle before the
 	// PHY registers are touched.
 	regs[RK3399_CRU_SOFTRST_CON(20) / 4] = (1u << (12 + 16));
+
+	TRACE_MODULE_ALWAYS("tcphy: gates %#08" B_PRIx32 "/%#08" B_PRIx32
+		" resets %#08" B_PRIx32 "/%#08" B_PRIx32 "\n",
+		regs[RK3399_CRU_CLKGATE_CON(13) / 4],
+		regs[RK3399_CRU_CLKGATE_CON(21) / 4],
+		regs[RK3399_CRU_SOFTRST_CON(9) / 4],
+		regs[RK3399_CRU_SOFTRST_CON(20) / 4]);
 
 	usb_rk3399_mmio_barrier();
 	delete_area(area);
@@ -378,6 +386,11 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 		}
 		snooze(10);
 	}
+
+	// The working state has bandgap 0x3 and both PLL state machines at 0x64.
+	TRACE_MODULE_ALWAYS("tcphy: bandgap %#08" B_PRIx32 " pllsm0 %#08"
+		B_PRIx32 " pllsm1 %#08" B_PRIx32 "\n",
+		regs[0x84 / 4], regs[0xb0 / 4], regs[0xd0 / 4]);
 	delete_area(area);
 
 	if (!ready) {
