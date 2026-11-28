@@ -126,6 +126,20 @@
 #define TCPHY_TX_DIAG_TX_DRV(lane)	((0x41e1 | ((lane) << 9)) << 2)
 
 
+// Order writes between different peripheral regions. Uncached mappings post
+// their stores, and arm64 does not order them across devices; without this the
+// PHY reset could be released before its configuration reached the PHY.
+static inline void
+usb_rk3399_mmio_barrier()
+{
+#if defined(__aarch64__)
+	__asm__ __volatile__("dsb sy" : : : "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
+
 static inline status_t
 usb_rk3399_map(phys_addr_t base, size_t size, volatile uint32** _regs,
 	area_id* _area)
@@ -269,6 +283,7 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// PHY registers are touched.
 	regs[RK3399_CRU_SOFTRST_CON(20) / 4] = (1u << (12 + 16));
 
+	usb_rk3399_mmio_barrier();
 	delete_area(area);
 	snooze(1000);
 
@@ -280,6 +295,7 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	regs[RK3399_GRF_USB3OTG_CON1(0) / 4] = RK3399_USB3OTG_CON1_U3_DIS << 16;
 	// Connector direction: normal orientation (bit 0 of 0xe580).
 	regs[RK3399_GRF_USB3PHY_CON0(0) / 4] |= (1u << 16);
+	usb_rk3399_mmio_barrier();
 	delete_area(area);
 
 	status = usb_rk3399_map(RK3399_TCPHY0_BASE, RK3399_TCPHY0_SIZE, &regs,
@@ -344,6 +360,7 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// exists.
 	regs[TCPHY_PMA_LANE_CFG / 4] = TCPHY_PIN_ASSIGN_D_F;
 	regs[TCPHY_DP_MODE_CTL / 4] = TCPHY_DP_MODE_ENTER_A2;
+	usb_rk3399_mmio_barrier();
 
 	TRACE_MODULE_ALWAYS("tcphy: CMN_CTRL1 %#08" B_PRIx32 " lane cfg %#08"
 		B_PRIx32 "\n", regs[TCPHY_PMA_CMN_CTRL1 / 4],
