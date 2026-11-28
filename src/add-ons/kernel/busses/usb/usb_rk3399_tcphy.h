@@ -1,0 +1,262 @@
+/*
+ * Copyright 2026 RenkuOS contributors. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ *
+ * Bring-up of the RK3399 Type-C PHY's USB3 half, for the USB-C port's
+ * SuperSpeed lanes. The sequence, register offsets and values are ported from
+ * NetBSD's sys/arch/arm/rockchip/rk_tcphy.c (BSD-2-Clause), which came from
+ * FreeBSD's rktcphy.c by Emmanuel Vadot. The clock, reset and power domain
+ * bits are from the RK3399 clock tree and PMU, as recorded in the hardware
+ * notes (hw-behavior/cru-clocks.md and the RK3399 domain table).
+ */
+#ifndef USB_RK3399_TCPHY_H
+#define USB_RK3399_TCPHY_H
+
+#include <KernelExport.h>
+#include <OS.h>
+
+
+#define RK3399_CRU_BASE			0xff750000
+#define RK3399_PMU_BASE			0xff310000
+#define RK3399_TCPHY0_BASE		0xff7c0000
+#define RK3399_TCPHY0_SIZE		0x40000
+
+// CRU registers. The hiword write mask applies to all of them; a gate bit is
+// 1 = clock off, a reset bit is 1 = asserted.
+#define RK3399_CRU_CLKSEL_CON(n)	(0x0100 + (n) * 4)
+#define RK3399_CRU_SOFTRST_CON(n)	(0x0400 + (n) * 4)
+#define RK3399_CRU_CLKGATE_CON(n)	(0x0800 + (n) * 4)
+
+// PMU power domain control and status; 1 = powered down.
+#define RK3399_PMU_PWRDN_CON		0x14
+#define RK3399_PMU_PWRDN_ST		0x18
+#define RK3399_PMU_PD_TCPD0		8
+
+// GRF, offsets from the syscon base (0xff770000).
+#define RK3399_GRF_USB3OTG_CON1(x)	(0x2430 + (0x10 * (x)) + 0x4)
+#define RK3399_USB3OTG_CON1_U3_DIS	(1 << 0)
+#define RK3399_GRF_USB3PHY_CON0(x)	(0x0e580 + (0xc * (x)))
+#define RK3399_USB3PHY_CON0_USB2_ONLY	(1 << 3)
+
+// Type-C PHY registers, offsets in the 0xff7c0000 window.
+#define TCPHY_PMA_LANE_CFG		(0xc000 << 2)
+#define TCPHY_PIN_ASSIGN_D_F		0x5100
+#define TCPHY_DP_MODE_CTL		(0xc008 << 2)
+#define TCPHY_DP_MODE_ENTER_A2		0xc104
+#define TCPHY_PMA_CMN_CTRL1		(0xc800 << 2)
+#define TCPHY_PMA_CMN_CTRL1_READY	(1 << 0)
+
+#define TCPHY_CMN_PLL0_VCOCAL_INIT	(0x84 << 2)
+#define TCPHY_CMN_PLL0_VCOCAL_ITER	(0x85 << 2)
+#define TCPHY_CMN_PLL0_INTDIV		(0x94 << 2)
+#define TCPHY_CMN_PLL0_FRACDIV		(0x95 << 2)
+#define TCPHY_CMN_PLL0_HIGH_THR		(0x96 << 2)
+#define TCPHY_CMN_PLL0_DSM_DIAG		(0x97 << 2)
+#define TCPHY_CMN_PLL0_SS_CTRL1		(0x98 << 2)
+#define TCPHY_CMN_PLL0_SS_CTRL2		(0x99 << 2)
+#define TCPHY_CMN_DIAG_PLL0_FBH_OVRD	(0x1c0 << 2)
+#define TCPHY_CMN_DIAG_PLL0_FBL_OVRD	(0x1c1 << 2)
+#define TCPHY_CMN_DIAG_PLL0_OVRD	(0x1c2 << 2)
+#define TCPHY_CMN_DIAG_PLL0_V2I_TUNE	(0x1c5 << 2)
+#define TCPHY_CMN_DIAG_PLL0_CP_TUNE	(0x1c6 << 2)
+#define TCPHY_CMN_DIAG_PLL0_LF_PROG	(0x1c7 << 2)
+#define TCPHY_CMN_DIAG_HSCLK_SEL	(0x1e0 << 2)
+#define TCPHY_CMN_DIAG_HSCLK_SEL_PLL_CONFIG	0x30
+#define TCPHY_CMN_DIAG_HSCLK_SEL_PLL_MASK	0x33
+
+#define TCPHY_TX_TXCC_MGNFS_MULT_000(lane)	((0x4050 | ((lane) << 9)) << 2)
+#define TCPHY_XCVR_DIAG_BIDI_CTRL(lane)		((0x40e8 | ((lane) << 9)) << 2)
+#define TCPHY_XCVR_DIAG_LANE_FCM_EN_MGN(lane)	((0x40f2 | ((lane) << 9)) << 2)
+#define TCPHY_TX_PSC_A0(lane)			((0x4100 | ((lane) << 9)) << 2)
+#define TCPHY_TX_PSC_A1(lane)			((0x4101 | ((lane) << 9)) << 2)
+#define TCPHY_TX_PSC_A2(lane)			((0x4102 | ((lane) << 9)) << 2)
+#define TCPHY_TX_PSC_A3(lane)			((0x4103 | ((lane) << 9)) << 2)
+#define TCPHY_TX_RCVDET_EN_TMR(lane)		((0x4122 | ((lane) << 9)) << 2)
+#define TCPHY_TX_RCVDET_ST_TMR(lane)		((0x4123 | ((lane) << 9)) << 2)
+
+#define TCPHY_RX_PSC_A0(lane)			((0x8000 | ((lane) << 9)) << 2)
+#define TCPHY_RX_PSC_A1(lane)			((0x8001 | ((lane) << 9)) << 2)
+#define TCPHY_RX_PSC_A2(lane)			((0x8002 | ((lane) << 9)) << 2)
+#define TCPHY_RX_PSC_A3(lane)			((0x8003 | ((lane) << 9)) << 2)
+#define TCPHY_RX_PSC_CAL(lane)			((0x8006 | ((lane) << 9)) << 2)
+#define TCPHY_RX_PSC_RDY(lane)			((0x8007 | ((lane) << 9)) << 2)
+#define TCPHY_RX_SIGDET_HL_FILT_TMR(lane)	((0x8090 | ((lane) << 9)) << 2)
+#define TCPHY_RX_REE_CTRL_DATA_MASK(lane)	((0x81bb | ((lane) << 9)) << 2)
+#define TCPHY_RX_DIAG_SIGDET_TUNE(lane)		((0x81dc | ((lane) << 9)) << 2)
+
+
+static inline status_t
+usb_rk3399_map(phys_addr_t base, size_t size, volatile uint32** _regs,
+	area_id* _area)
+{
+	void* address = NULL;
+	area_id area = map_physical_memory("rk3399 tcphy", base, size,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&address);
+	if (area < B_OK)
+		return area;
+
+	*_regs = (volatile uint32*)address;
+	*_area = area;
+	return B_OK;
+}
+
+
+/*!	Bring up the Type-C PHY's USB3 half so the DWC3 core can train
+	SuperSpeed. Returns B_OK only when the PHY's PLL reported ready; the power
+	domain is verified first so an unpowered block is never accessed.
+*/
+static inline status_t
+usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
+{
+	volatile uint32* regs;
+	area_id area;
+
+	// The PHY's power domain, PD_TCPD0. A domain that refuses to come up means
+	// its blocks must not be touched at all.
+	status_t status = usb_rk3399_map(RK3399_PMU_BASE, 0x1000, &regs, &area);
+	if (status != B_OK)
+		return status;
+
+	if ((regs[RK3399_PMU_PWRDN_ST / 4] & (1u << RK3399_PMU_PD_TCPD0)) != 0) {
+		regs[RK3399_PMU_PWRDN_CON / 4]
+			= (1u << (RK3399_PMU_PD_TCPD0 + 16));
+		bool up = false;
+		for (int i = 0; i < 1000; i++) {
+			if ((regs[RK3399_PMU_PWRDN_ST / 4]
+					& (1u << RK3399_PMU_PD_TCPD0)) == 0) {
+				up = true;
+				break;
+			}
+			snooze(10);
+		}
+		if (!up) {
+			delete_area(area);
+			TRACE_MODULE_ERROR("tcphy: power domain TCPD0 did not come up\n");
+			return B_TIMED_OUT;
+		}
+	}
+	delete_area(area);
+
+	// Clocks first, with the PHY and its pipe held in reset.
+	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
+	if (status != B_OK)
+		return status;
+
+	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (((1u << 4) | (1u << 5)) << 16)
+		| ((1u << 4) | (1u << 5));
+	regs[RK3399_CRU_SOFTRST_CON(20) / 4] = (1u << (12 + 16)) | (1u << 12);
+
+	// SCLK_UPHY0_TCPDPHY_REF (gate bit 4) and SCLK_UPHY0_TCPDCORE (bit 5).
+	regs[RK3399_CRU_CLKGATE_CON(13) / 4] = ((1u << 4) | (1u << 5)) << 16;
+
+	// SCLK_UPHY0_TCPDCORE = CPLL / 16 = 50 MHz: mux bits 7:6 = CPLL, divider
+	// bits 4:0 = 15.
+	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0xdfu << 16) | (2u << 6) | 15;
+
+	// Release the register interface's reset.
+	regs[RK3399_CRU_SOFTRST_CON(20) / 4] = (1u << (12 + 16));
+
+	delete_area(area);
+
+	// Let the core drive USB3 and the PHY use its SuperSpeed lanes.
+	status = usb_rk3399_map(grfBase, 0x10000, &regs, &area);
+	if (status != B_OK)
+		return status;
+	regs[RK3399_GRF_USB3PHY_CON0(0) / 4] = RK3399_USB3PHY_CON0_USB2_ONLY << 16;
+	regs[RK3399_GRF_USB3OTG_CON1(0) / 4] = RK3399_USB3OTG_CON1_U3_DIS << 16;
+	delete_area(area);
+
+	status = usb_rk3399_map(RK3399_TCPHY0_BASE, RK3399_TCPHY0_SIZE, &regs,
+		&area);
+	if (status != B_OK)
+		return status;
+
+	// 24 MHz configuration and PLL.
+	regs[TCPHY_PMA_CMN_CTRL1 / 4] = 0x830;
+	for (uint32 lane = 0; lane < 4; lane++) {
+		regs[TCPHY_XCVR_DIAG_LANE_FCM_EN_MGN(lane) / 4] = 0x90;
+		regs[TCPHY_TX_RCVDET_EN_TMR(lane) / 4] = 0x960;
+		regs[TCPHY_TX_RCVDET_ST_TMR(lane) / 4] = 0x30;
+	}
+
+	uint32 hsclk = regs[TCPHY_CMN_DIAG_HSCLK_SEL / 4];
+	hsclk = (hsclk & ~TCPHY_CMN_DIAG_HSCLK_SEL_PLL_MASK)
+		| TCPHY_CMN_DIAG_HSCLK_SEL_PLL_CONFIG;
+	regs[TCPHY_CMN_DIAG_HSCLK_SEL / 4] = hsclk;
+
+	regs[TCPHY_CMN_PLL0_VCOCAL_INIT / 4] = 0xf0;
+	regs[TCPHY_CMN_PLL0_VCOCAL_ITER / 4] = 0x18;
+	regs[TCPHY_CMN_PLL0_INTDIV / 4] = 0xd0;
+	regs[TCPHY_CMN_PLL0_FRACDIV / 4] = 0x4a4a;
+	regs[TCPHY_CMN_PLL0_HIGH_THR / 4] = 0x34;
+	regs[TCPHY_CMN_PLL0_SS_CTRL1 / 4] = 0x1ee;
+	regs[TCPHY_CMN_PLL0_SS_CTRL2 / 4] = 0x7f03;
+	regs[TCPHY_CMN_PLL0_DSM_DIAG / 4] = 0x20;
+	regs[TCPHY_CMN_DIAG_PLL0_OVRD / 4] = 0;
+	regs[TCPHY_CMN_DIAG_PLL0_FBH_OVRD / 4] = 0;
+	regs[TCPHY_CMN_DIAG_PLL0_FBL_OVRD / 4] = 0;
+	regs[TCPHY_CMN_DIAG_PLL0_V2I_TUNE / 4] = 0x7;
+	regs[TCPHY_CMN_DIAG_PLL0_CP_TUNE / 4] = 0x45;
+	regs[TCPHY_CMN_DIAG_PLL0_LF_PROG / 4] = 0x8;
+
+	// Transmit and receive lanes.
+	regs[TCPHY_TX_PSC_A0(0) / 4] = 0x7799;
+	regs[TCPHY_TX_PSC_A1(0) / 4] = 0x7798;
+	regs[TCPHY_TX_PSC_A2(0) / 4] = 0x5098;
+	regs[TCPHY_TX_PSC_A3(0) / 4] = 0x5098;
+	regs[TCPHY_TX_TXCC_MGNFS_MULT_000(0) / 4] = 0x0;
+	regs[TCPHY_XCVR_DIAG_BIDI_CTRL(0) / 4] = 0xbf;
+
+	regs[TCPHY_RX_PSC_A0(1) / 4] = 0xa6fd;
+	regs[TCPHY_RX_PSC_A1(1) / 4] = 0xa6fd;
+	regs[TCPHY_RX_PSC_A2(1) / 4] = 0xa410;
+	regs[TCPHY_RX_PSC_A3(1) / 4] = 0x2410;
+	regs[TCPHY_RX_PSC_CAL(1) / 4] = 0x23ff;
+	regs[TCPHY_RX_SIGDET_HL_FILT_TMR(1) / 4] = 0x13;
+	regs[TCPHY_RX_REE_CTRL_DATA_MASK(1) / 4] = 0x03e7;
+	regs[TCPHY_RX_DIAG_SIGDET_TUNE(1) / 4] = 0x1004;
+	regs[TCPHY_RX_PSC_RDY(1) / 4] = 0x2010;
+	regs[TCPHY_XCVR_DIAG_BIDI_CTRL(1) / 4] = 0xfb;
+
+	// Pin assignment D/F. This is a fixed lane mapping, so SuperSpeed works
+	// with the plug in that orientation only until an orientation switch
+	// exists.
+	regs[TCPHY_PMA_LANE_CFG / 4] = TCPHY_PIN_ASSIGN_D_F;
+	regs[TCPHY_DP_MODE_CTL / 4] = TCPHY_DP_MODE_ENTER_A2;
+
+	bool ready = false;
+	for (int i = 0; i < 10000; i++) {
+		if ((regs[TCPHY_PMA_CMN_CTRL1 / 4]
+				& TCPHY_PMA_CMN_CTRL1_READY) != 0) {
+			ready = true;
+			break;
+		}
+		snooze(10);
+	}
+	delete_area(area);
+
+	if (!ready) {
+		TRACE_MODULE_ERROR("tcphy: PLL did not lock\n");
+		return B_TIMED_OUT;
+	}
+
+	// Release the PHY core, then its pipe.
+	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
+	if (status != B_OK)
+		return status;
+	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (5 + 16));
+	delete_area(area);
+
+	status = usb_rk3399_map(RK3399_CRU_BASE, 0x1000, &regs, &area);
+	if (status != B_OK)
+		return status;
+	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (4 + 16));
+	delete_area(area);
+
+	return B_OK;
+}
+
+
+#endif	// USB_RK3399_TCPHY_H

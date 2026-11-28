@@ -70,6 +70,8 @@ usb_fdt_has_compatible(fdt_device_module_info* module, fdt_device* dev,
 #define RK3399_GPIO1_VBUS_5VOUT		(1u << 3)	// bank 1, A3
 #define RK3399_GPIO4_VCC5V0_OTG		(1u << 26)	// bank 4, D2
 
+#include "usb_rk3399_tcphy.h"
+
 #define DWC3_GCTL			0xc110
 #define DWC3_GCTL_PRTCAPDIR_HOST	(1 << 12)
 #define DWC3_GCTL_PRTCAPDIR_MASK	(3 << 12)
@@ -259,9 +261,20 @@ usb_rk3399_setup(phys_addr_t address, uint64 length)
 	usb_rk3399_usb_power_on();
 	usb_rk3399_usb2phy_power_on();
 
-	// Only the DWC3 controllers have a wrapper at the register base.
-	if (address == 0xfe800000 || address == 0xfe900000)
+	// Only the DWC3 controllers have a wrapper at the register base. The
+	// first one's SuperSpeed lanes go through the Type-C PHY, which has to be
+	// up before the core starts.
+	if (address == 0xfe800000 || address == 0xfe900000) {
+		if (address == 0xfe800000) {
+			status_t status = usb_rk3399_tcphy_usb3_on(RK3399_USB_GRF_BASE);
+			if (status == B_OK)
+				TRACE_MODULE_ALWAYS("rk3399: Type-C PHY USB3 ready\n");
+			else
+				TRACE_MODULE_ALWAYS("rk3399: Type-C PHY USB3 unavailable: %s\n",
+					strerror(status));
+		}
 		usb_rk3399_dwc3_init(address, length);
+	}
 }
 
 
