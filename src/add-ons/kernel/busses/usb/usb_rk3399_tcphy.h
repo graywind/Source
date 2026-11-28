@@ -306,6 +306,13 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	regs[RK3399_GRF_USB3OTG_CON1(0) / 4] = RK3399_USB3OTG_CON1_U3_DIS << 16;
 	// Connector direction: normal orientation (bit 0 of 0xe580).
 	regs[RK3399_GRF_USB3PHY_CON0(0) / 4] |= (1u << 16);
+	// external_psm (0xe588 bit 14, write enable 30): the working state has
+	// this set, and it selects the PMA state machine's clock.
+	regs[0xe588 / 4] = (1u << (14 + 16)) | (1u << 14);
+	TRACE_MODULE_ALWAYS("tcphy: GRF 0xe580 %#08" B_PRIx32 " 0xe588 %#08"
+		B_PRIx32 " 0x2434 %#08" B_PRIx32 " 0x6268 %#08" B_PRIx32 "\n",
+		regs[0xe580 / 4], regs[0xe588 / 4], regs[0x2434 / 4],
+		regs[0x6268 / 4]);
 	usb_rk3399_mmio_barrier();
 	delete_area(area);
 
