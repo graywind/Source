@@ -172,6 +172,38 @@ dump_sem_list(int argc, char** argv)
 }
 
 
+/*!	Diagnostic counterpart of the debugger's "sems" command: lists only the
+	semaphores threads are queued on, with their owners, via dprintf() so the
+	lines end up in the syslog too. Called from the stall heartbeat.
+*/
+void
+kernel_dump_waiting_semaphores(void)
+{
+	int32 count = 0;
+
+	for (int32 i = 0; i < sMaxSems; i++) {
+		struct sem_entry* sem = &sSems[i];
+		if (sem->id < 0 || sem->queue.IsEmpty())
+			continue;
+
+		debug_dump_printf("sem %-5" B_PRId32 " count %" B_PRId32
+			" owner %-5" B_PRId32 " last %-5" B_PRId32 " waiters", sem->id,
+			sem->u.used.count, sem->u.used.owner,
+			sem->u.used.last_acquirer > 0 ? sem->u.used.last_acquirer : 0);
+
+		ThreadQueue::Iterator it = sem->queue.GetIterator();
+		while (queued_thread* entry = it.Next())
+			debug_dump_printf(" %" B_PRId32, entry->thread->id);
+		debug_dump_printf("  %s\n", sem->u.used.name);
+
+		count++;
+	}
+
+	debug_dump_printf("stall heartbeat: %" B_PRId32
+		" semaphores with waiters\n", count);
+}
+
+
 static void
 dump_sem(struct sem_entry* sem)
 {

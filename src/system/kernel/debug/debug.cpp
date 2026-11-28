@@ -2297,6 +2297,68 @@ kprintf_unfiltered(const char* format, ...)
 }
 
 
+//	#pragma mark - diagnostic dump capture
+
+
+static char*	sDumpCaptureBuffer = NULL;
+static size_t	sDumpCaptureSize = 0;
+static size_t	sDumpCaptureUsed = 0;
+
+
+void
+debug_dump_capture(char* buffer, size_t size)
+{
+	sDumpCaptureBuffer = buffer;
+	sDumpCaptureSize = size;
+	sDumpCaptureUsed = 0;
+
+	if (buffer != NULL && size > 0)
+		buffer[0] = '\0';
+}
+
+
+size_t
+debug_dump_end(void)
+{
+	size_t used = sDumpCaptureUsed;
+
+	sDumpCaptureBuffer = NULL;
+	sDumpCaptureSize = 0;
+	sDumpCaptureUsed = 0;
+
+	return used;
+}
+
+
+void
+debug_dump_printf(const char* format, ...)
+{
+	char line[256];
+
+	va_list args;
+	va_start(args, format);
+	int length = vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	if (length < 0)
+		return;
+
+	if (sDumpCaptureBuffer == NULL) {
+		dprintf("%s", line);
+		return;
+	}
+
+	if (sDumpCaptureUsed >= sDumpCaptureSize)
+		return;
+	size_t available = sDumpCaptureSize - sDumpCaptureUsed;
+	if ((size_t)length >= available)
+		length = available - 1;
+
+	memcpy(sDumpCaptureBuffer + sDumpCaptureUsed, line, length);
+	sDumpCaptureUsed += length;
+	sDumpCaptureBuffer[sDumpCaptureUsed] = '\0';
+}
+
+
 const char*
 debug_demangle_symbol(const char* symbol, char* buffer, size_t bufferSize,
 	bool* _isObjectMethod)

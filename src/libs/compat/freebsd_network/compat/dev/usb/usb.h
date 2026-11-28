@@ -50,7 +50,15 @@ enum usb_dev_speed {
 	USB_SPEED_FULL,
 	USB_SPEED_HIGH,
 	USB_SPEED_SUPER,
+	/* Enhanced SuperSpeed links, in USB 3.2 rank order (FreeBSD 13+) */
+	USB_SPEED_SUPER_PLUS_X2,
+	USB_SPEED_SUPER_PLUS,
+	USB_SPEED_SUPER_PLUS_GEN2_X2,
 };
+
+/* interface classes used by the drivers */
+#define	UICLASS_VENDOR		0xff
+#define	UISUBCLASS_VENDOR	0xff
 
 enum usb_hc_mode {
 	USB_MODE_HOST,		/* initiates transfers */

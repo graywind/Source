@@ -145,4 +145,14 @@ devclass_t devclass_find(const char *classname);
 device_t devclass_get_device(devclass_t dc, int unit);
 int devclass_get_maxunit(devclass_t dc);
 
+
+/* There is no bus topology lock in this compat layer; usb_ethernet.c defines
+   the same no-op macros locally. */
+#ifndef bus_topo_lock
+#define bus_topo_lock()
+#endif
+#ifndef bus_topo_unlock
+#define bus_topo_unlock()
+#endif
+
 #endif	/* _FBSD_COMPAT_SYS_BUS_H_ */

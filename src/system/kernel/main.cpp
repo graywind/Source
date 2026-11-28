@@ -33,6 +33,9 @@
 #include <elf.h>
 #include <find_directory_private.h>
 #include <fs/devfs.h>
+#include <fs_cache.h>
+#include <fcntl.h>
+#include <syscalls.h>
 #include <fs/KPath.h>
 #include <interrupts.h>
 #include <kdevice_manager.h>
@@ -53,6 +56,7 @@
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
 #include <sem.h>
+#include <thread.h>
 #include <smp.h>
 #include <stack_protector.h>
 #include <syscall_filter.h>
@@ -66,6 +70,11 @@
 #include <boot/kernel_args.h>
 
 #include "vm/VMAnonymousCache.h"
+
+
+// Diagnostic in the device manager: reports the thread holding the legacy
+// driver lock, which devfs scans keep while reading the boot volume.
+extern "C" void legacy_driver_dump_lock(void);
 
 
 //#define TRACE_BOOT
@@ -382,6 +391,58 @@ boot_watchdog(void* /*unused*/)
 
 // Temporary bring-up diagnostic: print what each CPU is running so a silent
 // stall names its own thread. Remove with the other stall instrumentation.
+static char sStallDumpBuffer[16384];
+
+
+// Print the dump sections, alternating so that each dump fits on the screen.
+static void
+_dump_stall_sections(int32 tick)
+{
+	if ((tick / 15) % 2 == 0) {
+		kernel_dump_threads(false);
+		kernel_dump_waiting_semaphores();
+	} else {
+		block_cache_dump_open_transactions();
+		kernel_dump_threads(true);
+	}
+	legacy_driver_dump_lock();
+}
+
+
+// Write a dump to the boot volume, bypassing syslog_daemon. The file is
+// appended to, with a header per dump, so consecutive dumps stay comparable.
+static void
+_write_stall_dump(int32 tick, const char* data, size_t length)
+{
+	int fd = _kern_open(-1, "/boot/system/var/log/stall-dump.txt",
+		O_WRONLY | O_CREAT, 0644);
+	if (fd < 0) {
+		dprintf("stall heartbeat: opening the dump file failed: %s\n",
+			strerror(fd));
+		return;
+	}
+
+	char header[128];
+	int headerLength = snprintf(header, sizeof(header),
+		"\n--- stall dump: tick %" B_PRId32 ", uptime %" B_PRId64 "us ---\n",
+		tick, system_time());
+
+	// O_APPEND alone does not place the write, so seek to the end explicitly.
+	off_t position = _kern_seek(fd, 0, SEEK_END);
+	ssize_t written = -1;
+	if (position >= 0) {
+		_kern_write(fd, position, header, headerLength);
+		written = _kern_write(fd, position + headerLength, data, length);
+	}
+	_kern_close(fd);
+
+	if (written != (ssize_t)length) {
+		dprintf("stall heartbeat: dump write returned %ld of %lu\n",
+			(long)written, (unsigned long)length);
+	}
+}
+
+
 static int32
 stall_heartbeat(void* /*unused*/)
 {
@@ -401,6 +462,28 @@ stall_heartbeat(void* /*unused*/)
 				break;
 		}
 		dprintf("heartbeat %" B_PRId32 ":%s\n", tick, buffer);
+
+		// When the boot is stuck, the running threads are all idle; what
+		// matters then is which threads are blocked, on what, and which
+		// transactions never ended. Collect a dump into a buffer and try to
+		// write it to the boot volume, since the syslog has stayed empty on
+		// the stalled boots, then print the same dump to the screen.
+		if (tick == 10 || (tick > 10 && tick % 15 == 0)) {
+			debug_dump_capture(sStallDumpBuffer, sizeof(sStallDumpBuffer));
+			_dump_stall_sections(tick);
+			_write_stall_dump(tick, sStallDumpBuffer, debug_dump_end());
+
+			// Force everything, including whatever syslog_daemon still has
+			// buffered, out to the boot volume, so a power-off after a stall
+			// leaves the data on the card.
+			status_t syncStatus = _kern_sync();
+			if (syncStatus != B_OK) {
+				dprintf("stall heartbeat: sync failed: %s\n",
+					strerror(syncStatus));
+			}
+
+			_dump_stall_sections(tick);
+		}
 	}
 	return 0;
 }

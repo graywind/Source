@@ -284,6 +284,8 @@ struct cache_transaction {
 	bool			has_sub_transaction;
 	bigtime_t		last_used;
 	int32			busy_writing_count;
+	thread_id		owner;
+	bigtime_t		started;
 };
 
 
@@ -1059,6 +1061,8 @@ cache_transaction::cache_transaction()
 	has_sub_transaction = false;
 	last_used = system_time();
 	busy_writing_count = 0;
+	owner = -1;
+	started = last_used;
 }
 
 
@@ -3077,6 +3081,44 @@ block_cache_used_memory(void)
 //	#pragma mark - public transaction API
 
 
+/*!	Diagnostic counterpart of the cache debug output: lists the block cache
+	transactions that are still open and the threads that started them. Called
+	from the stall heartbeat, so it must not wait for the cache list lock.
+	Kernel only: this file is also compiled for the userlandfs server, where
+	dprintf() means the POSIX function.
+*/
+#ifdef _KERNEL_MODE
+void
+block_cache_dump_open_transactions(void)
+{
+	MutexTryLocker locker(sCachesLock);
+	if (!locker.IsLocked()) {
+		debug_dump_printf("open transactions: cache list is locked\n");
+		return;
+	}
+
+	bigtime_t now = system_time();
+	int32 count = 0;
+	DoublyLinkedList<block_cache>::Iterator iterator = sCaches.GetIterator();
+	while (block_cache* cache = iterator.Next()) {
+		cache_transaction* transaction = cache->last_transaction;
+		if (transaction == NULL || !transaction->open)
+			continue;
+
+		debug_dump_printf("open transaction: cache %p id %" B_PRId32
+			" blocks %" B_PRId32 " busy %" B_PRId32 " owner %" B_PRId32
+			" age %" B_PRId64 "us\n", cache, transaction->id,
+			transaction->num_blocks, transaction->busy_writing_count,
+			transaction->owner, (int64)(now - transaction->started));
+		count++;
+	}
+
+	debug_dump_printf("stall heartbeat: %" B_PRId32
+		" transactions still open\n", count);
+}
+#endif	// _KERNEL_MODE
+
+
 int32
 cache_start_transaction(void* _cache)
 {
@@ -3093,6 +3135,8 @@ cache_start_transaction(void* _cache)
 		return B_NO_MEMORY;
 
 	transaction->id = atomic_add(&cache->next_transaction_id, 1);
+	transaction->owner = find_thread(NULL);
+	transaction->started = system_time();
 	cache->last_transaction = transaction;
 
 	TRACE(("cache_start_transaction(): id %" B_PRId32 " started\n", transaction->id));

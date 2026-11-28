@@ -269,7 +269,7 @@ usb_rk3399_setup(phys_addr_t address, uint64 length)
 		// holds its PLL until the controller's pipe is live.
 		usb_rk3399_dwc3_init(address, length);
 
-		if (false && address == 0xfe800000) {
+		if (address == 0xfe800000) {
 			status_t status = usb_rk3399_tcphy_usb3_on(RK3399_USB_GRF_BASE);
 			if (status == B_OK)
 				TRACE_MODULE_ALWAYS("rk3399: Type-C PHY USB3 ready\n");

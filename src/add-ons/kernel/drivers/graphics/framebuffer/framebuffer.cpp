@@ -60,13 +60,17 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
 	size_t size = bytesPerRow * height;
 
 	area_id area = map_physical_memory("framebuffer buffer", base,
-		size, B_ANY_KERNEL_ADDRESS, B_READ_AREA | B_WRITE_AREA,
-		(void**)&frameBuffer);
+		size, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+		B_READ_AREA | B_WRITE_AREA, (void**)&frameBuffer);
 	if (area < 0)
 		return area;
 
 	frame_buffer_update(frameBuffer, width, height, depth,
 		bytesPerRow);
+	// DEBUG
+	dprintf("framebuffer: remap area %d %#lx %ux%u depth %d bpr %u size %lu\n",
+		(int)area, base, width, height, depth, bytesPerRow,
+		(unsigned long)size);
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
 	// Do not delete the old mapping. The kernel debug console draws into it
@@ -146,6 +150,10 @@ framebuffer_uninit(framebuffer_info& info)
 	dprintf(DEVICE_NAME": framebuffer_uninit()\n");
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
+	// DEBUG
+	dprintf("framebuffer: uninit owns %d area %d buffer %#lx\n",
+		info.owns_frame_buffer, (int)info.frame_buffer_area,
+		info.frame_buffer);
 	if (info.owns_frame_buffer) {
 		frame_buffer_update(0, 0, 0, 0, 0);
 		delete_area(info.frame_buffer_area);

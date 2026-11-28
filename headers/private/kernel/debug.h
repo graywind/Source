@@ -198,6 +198,15 @@ extern void		kprintf_unfiltered(const char *format, ...)
 extern void		dprintf_no_syslog(const char *format, ...)
 					__attribute__ ((format (__printf__, 1, 2)));
 
+/* Diagnostic dump capture: while active, debug_dump_printf() appends the
+   formatted lines to the caller's buffer instead of printing them; with no
+   capture active it prints exactly like dprintf(). Used by the stall
+   heartbeat to write a dump to a file as well as to the screen. */
+extern void		debug_dump_capture(char* buffer, size_t size);
+extern size_t	debug_dump_end(void);
+extern void		debug_dump_printf(const char* format, ...)
+					__attribute__ ((format (__printf__, 1, 2)));
+
 extern bool		is_debug_variable_defined(const char* variableName);
 extern bool		set_debug_variable(const char* variableName, uint64 value);
 extern uint64	get_debug_variable(const char* variableName,

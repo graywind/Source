@@ -38,6 +38,7 @@
 #define SIOCSIFMTU				8923	/* set interface MTU */
 #define SIOCSIFMEDIA			8924	/* set net media */
 #define SIOCGIFMEDIA			8925	/* get net media */
+#define SIOCGIFXMEDIA			8930	/* get net extended media */
 
 #define SIOCGRTSIZE				8926	/* get route table size */
 #define SIOCGRTTABLE			8927	/* get route table */

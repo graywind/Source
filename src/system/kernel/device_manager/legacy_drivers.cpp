@@ -273,6 +273,55 @@ static DirectoryNodeHash sDirectoryNodeHash;
 static recursive_lock sLock;
 static bool sWatching;
 
+// Diagnostic: recursive_lock has no holder in KDEBUG builds, so track the
+// acquiring thread ourselves and let the stall heartbeat report it.
+static volatile thread_id sLockOwner = -1;
+static volatile bigtime_t sLockAcquired = 0;
+static char sLockActivity[96] = "";
+
+	// What the holder is doing: scanning a driver directory, loading an
+	// add-on or initializing a driver. Kept short for the dump line.
+static inline void
+set_lock_activity(const char* verb, const char* path)
+{
+	snprintf(sLockActivity, sizeof(sLockActivity), "%s %s", verb, path);
+}
+
+struct LockOwnership {
+	thread_id	previousOwner;
+	bigtime_t	previousAcquired;
+
+	LockOwnership()
+	{
+		previousOwner = sLockOwner;
+		previousAcquired = sLockAcquired;
+		sLockOwner = find_thread(NULL);
+		sLockAcquired = system_time();
+	}
+
+	~LockOwnership()
+	{
+		if (previousOwner < 0)
+			sLockActivity[0] = '\0';
+		sLockOwner = previousOwner;
+		sLockAcquired = previousAcquired;
+	}
+};
+
+extern "C" void
+legacy_driver_dump_lock(void)
+{
+	thread_id owner = sLockOwner;
+	if (owner < 0) {
+		debug_dump_printf("legacy driver lock: not held\n");
+		return;
+	}
+
+	debug_dump_printf("legacy driver lock: owner %" B_PRId32 " age %" B_PRId64
+		"us recursion %d %s\n", owner, (int64)(system_time() - sLockAcquired),
+		sLock.recursion, sLockActivity);
+}
+
 static DriverTable* sDriverHash;
 
 
@@ -588,6 +637,8 @@ add_driver(const char* path, image_id image)
 	int32 priority = get_priority(path);
 
 	RecursiveLocker _(sLock);
+	LockOwnership ownership;
+	set_lock_activity("init", path);
 
 	legacy_driver* driver = sDriverHash->Lookup(get_leaf(path));
 	if (driver != NULL) {
@@ -722,6 +773,7 @@ handle_driver_events(void* /*_fs*/, int /*iteration*/)
 			{
 				// Add new drivers
 				RecursiveLocker locker(sLock);
+				LockOwnership ownership;
 				TRACE(("  add driver %p\n", event->path));
 
 				legacy_driver* driver = sDriverHash->Lookup(
@@ -737,6 +789,7 @@ handle_driver_events(void* /*_fs*/, int /*iteration*/)
 			{
 				// Mark removed drivers as updated
 				RecursiveLocker locker(sLock);
+				LockOwnership ownership;
 				TRACE(("  remove driver %p\n", event->path));
 
 				legacy_driver* driver = sDriverHash->Lookup(
@@ -768,6 +821,7 @@ handle_driver_events(void* /*_fs*/, int /*iteration*/)
 	// Reload updated drivers
 
 	RecursiveLocker locker(sLock);
+	LockOwnership ownership;
 
 	DriverTable::Iterator iterator(sDriverHash);
 	while (iterator.HasNext()) {
@@ -807,6 +861,7 @@ DriverWatcher::EventOccurred(NotificationService& service,
 		return;
 
 	RecursiveLocker locker(sLock);
+	LockOwnership ownership;
 
 	legacy_driver* driver = find_driver(event->GetInt32("device", -1),
 		event->GetInt64("node", 0));
@@ -1277,6 +1332,7 @@ status_t
 LegacyDevice::InitDevice()
 {
 	RecursiveLocker _(sLock);
+	LockOwnership ownership;
 
 	if (fInitialized++ > 0)
 		return B_OK;
@@ -1306,6 +1362,7 @@ void
 LegacyDevice::UninitDevice()
 {
 	RecursiveLocker _(sLock);
+	LockOwnership ownership;
 
 	if (fInitialized-- > 1)
 		return;
@@ -1325,6 +1382,7 @@ void
 LegacyDevice::Removed()
 {
 	RecursiveLocker _(sLock);
+	LockOwnership ownership;
 
 	if (!fRemovedFromParent && fDriver != NULL)
 		fDriver->devices.Remove(this);
@@ -1476,6 +1534,7 @@ extern "C" status_t
 legacy_driver_rescan(const char* driverName)
 {
 	RecursiveLocker locker(sLock);
+	LockOwnership ownership;
 
 	legacy_driver* driver = sDriverHash->Lookup(driverName);
 	if (driver == NULL)

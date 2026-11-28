@@ -67,6 +67,7 @@ static void
 load_cpufreq_module()
 {
 	void* cookie = open_module_list(CPUFREQ_MODULES_PREFIX);
+	bool listed = false;
 
 	while (true) {
 		char name[B_FILE_NAME_LENGTH];
@@ -75,6 +76,7 @@ load_cpufreq_module()
 
 		if (read_next_module_name(cookie, name, &nameLength) != B_OK)
 			break;
+		listed = true;
 
 		if (get_module(name, (module_info**)&current) == B_OK) {
 			dprintf("found cpufreq module: %s\n", name);
@@ -92,9 +94,12 @@ load_cpufreq_module()
 
 	close_module_list(cookie);
 
-	if (sCPUPerformanceModule == NULL)
-		dprintf("no valid cpufreq module found\n");
-	else
+	// No module installed at all is the normal case on platforms without one;
+	// only a module that is present but fails to load is worth reporting.
+	if (sCPUPerformanceModule == NULL) {
+		if (listed)
+			dprintf("no valid cpufreq module found\n");
+	} else
 		scheduler_update_policy();
 }
 
@@ -103,6 +108,7 @@ static void
 load_cpuidle_module()
 {
 	void* cookie = open_module_list(CPUIDLE_MODULES_PREFIX);
+	bool listed = false;
 
 	while (true) {
 		char name[B_FILE_NAME_LENGTH];
@@ -111,6 +117,7 @@ load_cpuidle_module()
 
 		if (read_next_module_name(cookie, name, &nameLength) != B_OK)
 			break;
+		listed = true;
 
 		if (get_module(name, (module_info**)&current) == B_OK) {
 			dprintf("found cpuidle module: %s\n", name);
@@ -128,7 +135,7 @@ load_cpuidle_module()
 
 	close_module_list(cookie);
 
-	if (sCPUIdleModule == NULL)
+	if (sCPUIdleModule == NULL && listed)
 		dprintf("no valid cpuidle module found\n");
 }
 
