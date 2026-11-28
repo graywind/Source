@@ -265,6 +265,10 @@ usb_rk3399_setup(phys_addr_t address, uint64 length)
 	// first one's SuperSpeed lanes go through the Type-C PHY, which has to be
 	// up before the core starts.
 	if (address == 0xfe800000 || address == 0xfe900000) {
+		// Take the PIPE out of suspend before the Type-C PHY starts: the PHY
+		// holds its PLL until the controller's pipe is live.
+		usb_rk3399_dwc3_init(address, length);
+
 		if (address == 0xfe800000) {
 			status_t status = usb_rk3399_tcphy_usb3_on(RK3399_USB_GRF_BASE);
 			if (status == B_OK)
@@ -273,7 +277,6 @@ usb_rk3399_setup(phys_addr_t address, uint64 length)
 				TRACE_MODULE_ALWAYS("rk3399: Type-C PHY USB3 unavailable: %s\n",
 					strerror(status));
 		}
-		usb_rk3399_dwc3_init(address, length);
 	}
 }
 

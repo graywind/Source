@@ -157,6 +157,10 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	// 50 MHz from an 800 MHz CPLL). The reference must be the 24 MHz crystal:
 	// the PHY PLL cannot lock off the 32 kHz alternative.
 	regs[RK3399_CRU_CLKSEL_CON(64) / 4] = (0x9fdfu << 16) | (2u << 6) | 15;
+	TRACE_MODULE_ALWAYS("tcphy: CLKSEL_CON(64) %#08" B_PRIx32
+		" CPLL %#08" B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32 " %#08"
+		B_PRIx32 "\n", regs[RK3399_CRU_CLKSEL_CON(64) / 4],
+		regs[0x60 / 4], regs[0x64 / 4], regs[0x68 / 4], regs[0x6c / 4]);
 
 	// Release the register interface's reset and let it settle before the
 	// PHY registers are touched.
