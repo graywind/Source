@@ -240,6 +240,7 @@ private:
 									bigtime_t timeout, uint32* status);
 			status_t			_SetupDescriptors(IOOperation* operation,
 									uint32* _length);
+			void				_SyncDataVectors(IOOperation* operation);
 
 	static	int32				_HandleInterrupt(void* data);
 			int32				_HandleInterrupt();
@@ -808,27 +809,9 @@ DwMmc::_SetupDescriptors(IOOperation* operation, uint32* _length)
 }
 
 
-status_t
-DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
+void
+DwMmc::_SyncDataVectors(IOOperation* operation)
 {
-	off_t offset = operation->Offset();
-	if (offset % kBlockSize != 0 || operation->Length() % kBlockSize != 0)
-		return B_BAD_VALUE;
-
-	MutexLocker locker(fLock);
-
-	uint32 length;
-	status_t status = _SetupDescriptors(operation, &length);
-	if (status != B_OK)
-		return status;
-
-	// The IDMAC does not snoop the CPU caches. Clean and invalidate the
-	// buffers so the controller's view of memory is what it acts on, and the
-	// CPU refetches what it reads back. The vectors are known here only by
-	// physical address; go through the kernel's physical memory map, which is
-	// cacheable. A temporary map_physical_memory() area would be uncached, and
-	// cache maintenance on an uncached alias does not reliably reach the lines
-	// of the buffer's real mapping.
 	for (uint32 i = 0; i < operation->VecCount(); i++) {
 		const generic_io_vec& vec = operation->Vecs()[i];
 		phys_addr_t address = (phys_addr_t)vec.base;
@@ -852,6 +835,33 @@ DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 			left -= chunk;
 		}
 	}
+}
+
+
+status_t
+DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
+{
+	off_t offset = operation->Offset();
+	if (offset % kBlockSize != 0 || operation->Length() % kBlockSize != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(fLock);
+
+	uint32 length;
+	status_t status = _SetupDescriptors(operation, &length);
+	if (status != B_OK)
+		return status;
+
+	// The IDMAC does not snoop the CPU caches. Clean and invalidate the
+	// buffers before the transfer so dirty lines are written back and no stale
+	// ones survive, and invalidate again afterwards: a reader that touched the
+	// page while the DMA was running would otherwise keep the lines it
+	// refilled. The vectors are known here only by physical address; go
+	// through the kernel's physical memory map, which is cacheable. A
+	// temporary map_physical_memory() area would be uncached, and cache
+	// maintenance on an uncached alias does not reliably reach the lines of
+	// the buffer's real mapping.
+	_SyncDataVectors(operation);
 
 	bool isWrite = operation->IsWrite();
 	bool multiple = command == SD_READ_MULTIPLE_BLOCKS
@@ -901,6 +911,9 @@ DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 	// a write is only done when the card has programmed the blocks
 	if (isWrite && _WaitNotBusy(kDataTimeout) != B_OK)
 		return B_TIMED_OUT;
+
+	if (!isWrite)
+		_SyncDataVectors(operation);
 
 	return B_OK;
 }
