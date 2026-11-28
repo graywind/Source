@@ -380,6 +380,31 @@ boot_watchdog(void* /*unused*/)
 }
 
 
+// Temporary bring-up diagnostic: print what each CPU is running so a silent
+// stall names its own thread. Remove with the other stall instrumentation.
+static int32
+stall_heartbeat(void* /*unused*/)
+{
+	for (int32 tick = 0; tick < 90; tick++) {
+		snooze(20000000);
+		int32 cpuCount = smp_get_num_cpus();
+		char buffer[256];
+		buffer[0] = '\0';
+		int32 length = 0;
+		for (int32 cpu = 0; cpu < cpuCount; cpu++) {
+			Thread* thread = gCPU[cpu].running_thread;
+			length += snprintf(buffer + length, sizeof(buffer) - length,
+				" cpu%" B_PRId32 ":%s", cpu,
+				thread != NULL ? thread->name : "idle");
+			if (length >= (int32)sizeof(buffer) - 64)
+				break;
+		}
+		dprintf("heartbeat %" B_PRId32 ":%s\n", tick, buffer);
+	}
+	return 0;
+}
+
+
 static int32
 main2(void* /*unused*/)
 {
@@ -394,6 +419,8 @@ main2(void* /*unused*/)
 	sBootStage = 0;
 	spawn_kernel_thread(&boot_watchdog, "boot watchdog",
 		B_NORMAL_PRIORITY, NULL);
+	spawn_kernel_thread(&stall_heartbeat, "stall heartbeat",
+		B_LOW_PRIORITY, NULL);
 
 	commpage_init_post_cpus();
 #ifdef _COMPAT_MODE

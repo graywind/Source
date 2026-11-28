@@ -209,6 +209,7 @@ get_ciu_rate(fdt_device_module_info* module, fdt_device* dev)
 static volatile bool sTransferActive = false;
 static volatile bool sTransferReported = false;
 static volatile bigtime_t sTransferStart = 0;
+static volatile uint64 sTransferCount = 0;
 static char sTransferDescription[192];
 static bool sMonitorSpawned = false;
 
@@ -216,18 +217,25 @@ static bool sMonitorSpawned = false;
 static int32
 transfer_monitor(void*)
 {
+	int32 tick = 0;
 	while (true) {
 		snooze(5000000);
-		if (!sTransferActive || sTransferReported)
-			continue;
+		if (sTransferActive && !sTransferReported) {
+			bigtime_t elapsed = system_time() - sTransferStart;
+			if (elapsed >= 30000000) {
+				dprintf("dw_mmc: transfer outstanding for %lld ms: %s\n",
+					(long long)(elapsed / 1000), sTransferDescription);
+				sTransferReported = true;
+			}
+		}
 
-		bigtime_t elapsed = system_time() - sTransferStart;
-		if (elapsed < 30000000)
-			continue;
-
-		dprintf("dw_mmc: transfer outstanding for %lld ms: %s\n",
-			(long long)(elapsed / 1000), sTransferDescription);
-		sTransferReported = true;
+		if ((++tick % 4) == 0) {
+			dprintf("dw_mmc: %llu transfers, active %d%s%s%s\n",
+				(unsigned long long)sTransferCount, sTransferActive ? 1 : 0,
+				sTransferActive ? ": " : "",
+				sTransferActive ? sTransferDescription : "",
+				"");
+		}
 	}
 	return 0;
 }
@@ -891,6 +899,7 @@ DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 	status_t status = _DoIO(command, operation, offsetAsSectors);
 
 	sTransferActive = false;
+	sTransferCount++;
 	if (status != B_OK) {
 		dprintf("dw_mmc: transfer failed (%s): %s\n", strerror(status),
 			sTransferDescription);
