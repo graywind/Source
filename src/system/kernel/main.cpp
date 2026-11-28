@@ -385,8 +385,9 @@ boot_watchdog(void* /*unused*/)
 static int32
 stall_heartbeat(void* /*unused*/)
 {
+	dprintf("stall heartbeat: running\n");
 	for (int32 tick = 0; tick < 90; tick++) {
-		snooze(20000000);
+		snooze(tick < 4 ? 5000000 : 20000000);
 		int32 cpuCount = smp_get_num_cpus();
 		char buffer[256];
 		buffer[0] = '\0';
@@ -417,10 +418,15 @@ main2(void* /*unused*/)
 	boot_splash_init(sKernelArgs.boot_splash);
 
 	sBootStage = 0;
-	spawn_kernel_thread(&boot_watchdog, "boot watchdog",
-		B_NORMAL_PRIORITY, NULL);
-	spawn_kernel_thread(&stall_heartbeat, "stall heartbeat",
-		B_LOW_PRIORITY, NULL);
+	thread_id watchdogThread = spawn_kernel_thread(&boot_watchdog,
+		"boot watchdog", B_NORMAL_PRIORITY, NULL);
+	if (watchdogThread >= B_OK)
+		resume_thread(watchdogThread);
+
+	thread_id heartbeatThread = spawn_kernel_thread(&stall_heartbeat,
+		"stall heartbeat", B_LOW_PRIORITY, NULL);
+	if (heartbeatThread >= B_OK)
+		resume_thread(heartbeatThread);
 
 	commpage_init_post_cpus();
 #ifdef _COMPAT_MODE

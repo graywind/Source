@@ -466,9 +466,12 @@ DwMmc::Init(device_node* fdtNode)
 
 	if (!sMonitorSpawned) {
 		sMonitorSpawned = true;
-		if (spawn_kernel_thread(transfer_monitor, "dw_mmc monitor",
-				B_LOW_PRIORITY, NULL) < B_OK)
+		thread_id monitor = spawn_kernel_thread(transfer_monitor,
+			"dw_mmc monitor", B_LOW_PRIORITY, NULL);
+		if (monitor < B_OK)
 			ERROR("could not start the transfer monitor\n");
+		else
+			resume_thread(monitor);
 	}
 
 	_Write(DW_MMC_INTMASK, DW_MMC_INT_CD | DW_MMC_INT_CMD_DONE
