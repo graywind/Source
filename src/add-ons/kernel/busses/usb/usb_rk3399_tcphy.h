@@ -26,7 +26,7 @@
 // 1 = clock off, a reset bit is 1 = asserted.
 #define RK3399_CRU_CLKSEL_CON(n)	(0x0100 + (n) * 4)
 #define RK3399_CRU_SOFTRST_CON(n)	(0x0400 + (n) * 4)
-#define RK3399_CRU_CLKGATE_CON(n)	(0x0800 + (n) * 4)
+#define RK3399_CRU_CLKGATE_CON(n)	(0x0300 + (n) * 4)
 
 // PMU power domain control and status; 1 = powered down.
 #define RK3399_PMU_PWRDN_CON		0x14
@@ -267,6 +267,9 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 
 	// SCLK_UPHY0_TCPDPHY_REF (gate bit 4) and SCLK_UPHY0_TCPDCORE (bit 5).
 	regs[RK3399_CRU_CLKGATE_CON(13) / 4] = ((1u << 4) | (1u << 5)) << 16;
+	// PCLK_UPHY0_TCPHY (bit 5) and PCLK_UPHY0_TCPD (bit 6) of the next gate
+	// register; the register interface needs both.
+	regs[RK3399_CRU_CLKGATE_CON(21) / 4] = ((1u << 5) | (1u << 6)) << 16;
 
 	// CLKSEL_CON(64) carries both Type-C PHY clocks: SCLK_UPHY0_TCPDPHY_REF
 	// (mux bit 15 = xin24m, divider bits 12:8 = 0, so 24 MHz) and
@@ -393,9 +396,35 @@ usb_rk3399_tcphy_usb3_on(phys_addr_t grfBase)
 	if (status != B_OK)
 		return status;
 	regs[RK3399_CRU_SOFTRST_CON(9) / 4] = (1u << (4 + 16));
+	usb_rk3399_mmio_barrier();
 	delete_area(area);
 
-	return B_OK;
+	// The pipe has to report ready before the host port is enabled.
+	status = usb_rk3399_map(grfBase, 0x10000, &regs, &area);
+	if (status != B_OK)
+		return status;
+	usb_rk3399_mmio_barrier();
+
+	bool pipeReady = false;
+	for (int i = 0; i < 1000; i++) {
+		if ((regs[0xe5c0 / 4] & 1u) == 0) {
+			pipeReady = true;
+			break;
+		}
+		snooze(10);
+	}
+	if (pipeReady) {
+		// usb3_host_port: bit 12, write enable in bit 28.
+		regs[0x2434 / 4] = (1u << (12 + 16)) | (1u << 12);
+		usb_rk3399_mmio_barrier();
+	}
+
+	TRACE_MODULE_ALWAYS("tcphy: pipe %s, GRF pipe status %#08" B_PRIx32
+		" host port %#08" B_PRIx32 "\n", pipeReady ? "ready" : "stuck",
+		regs[0xe5c0 / 4], regs[0x2434 / 4]);
+	delete_area(area);
+
+	return pipeReady ? B_OK : B_TIMED_OUT;
 }
 
 
