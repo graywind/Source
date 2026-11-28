@@ -55,10 +55,6 @@ extern int32 cache_blocks_in_main_transaction(void *cache, int32 id);
 extern int32 cache_blocks_in_sub_transaction(void *cache, int32 id);
 extern bool cache_has_block_in_transaction(void* cache, int32 id, off_t blockNumber);
 
-/* diagnostics: list block cache transactions that are still open, with the
-   thread that started them (used by the stall heartbeat) */
-extern void block_cache_dump_open_transactions(void);
-
 /* block cache */
 extern void block_cache_delete(void *cache, bool allowWrites);
 extern void *block_cache_create(int fd, off_t numBlocks, size_t blockSize,

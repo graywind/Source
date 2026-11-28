@@ -67,11 +67,6 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
 
 	frame_buffer_update(frameBuffer, width, height, depth,
 		bytesPerRow);
-	// DEBUG
-	dprintf("framebuffer: remap area %d %#lx %ux%u depth %d bpr %u size %lu\n",
-		(int)area, base, width, height, depth, bytesPerRow,
-		(unsigned long)size);
-
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
 	// Do not delete the old mapping. The kernel debug console draws into it
 	// from another thread and does not take a lock that
@@ -149,12 +144,7 @@ framebuffer_uninit(framebuffer_info& info)
 {
 	dprintf(DEVICE_NAME": framebuffer_uninit()\n");
 
-	vm_change_clones_to_null_areas(info.frame_buffer_area);
-	// DEBUG
-	dprintf("framebuffer: uninit owns %d area %d buffer %#lx\n",
-		info.owns_frame_buffer, (int)info.frame_buffer_area,
-		info.frame_buffer);
-	if (info.owns_frame_buffer) {
+	vm_change_clones_to_null_areas(info.frame_buffer_area);	if (info.owns_frame_buffer) {
 		frame_buffer_update(0, 0, 0, 0, 0);
 		delete_area(info.frame_buffer_area);
 	}

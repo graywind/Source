@@ -26,20 +26,14 @@
 #endif
 #include <condition_variable.h>
 #include <cpu.h>
-#include <smp.h>
-#include <stdlib.h>
 #include <debug.h>
 #include <DPC.h>
 #include <elf.h>
 #include <find_directory_private.h>
 #include <fs/devfs.h>
-#include <fs_cache.h>
-#include <fcntl.h>
-#include <syscalls.h>
 #include <fs/KPath.h>
 #include <interrupts.h>
 #include <kdevice_manager.h>
-#include <driver_settings.h>
 #include <kdriver_settings.h>
 #include <kernel_daemon.h>
 #include <kmodule.h>
@@ -56,7 +50,6 @@
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
 #include <sem.h>
-#include <thread.h>
 #include <smp.h>
 #include <stack_protector.h>
 #include <syscall_filter.h>
@@ -70,11 +63,6 @@
 #include <boot/kernel_args.h>
 
 #include "vm/VMAnonymousCache.h"
-
-
-// Diagnostic in the device manager: reports the thread holding the legacy
-// driver lock, which devfs scans keep while reading the boot volume.
-extern "C" void legacy_driver_dump_lock(void);
 
 
 //#define TRACE_BOOT
@@ -303,192 +291,6 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 }
 
 
-static int32 sBootWatchdogCompleted = 0;
-static volatile int32 sBootStage = 0;
-
-static const char* const kBootStageNames[] = {
-	"initialising modules",
-	"bootstrapping file systems",
-	"initialising the device manager",
-	"mounting the boot file system",
-	"initialising CPU modules",
-	"initialising the VM",
-	"initialising the debugger",
-	"registering device driver paths",
-	"starting launch_daemon",
-};
-
-
-/*!	Panics if the boot does not reach userland in time.
-
-	A stall in the kernel otherwise leaves nothing behind: no userland means
-	no syslog, and without the debug screen the panel shows only the boot
-	splash. Turning the screen console on here, after the stall has already
-	happened, does not disturb whatever caused it.
-*/
-static int32
-boot_watchdog(void* /*unused*/)
-{
-	const bigtime_t start = system_time();
-	bigtime_t timeout = 300 * 1000000LL;
-
-	// The setting lives on the boot volume, which may not be mounted yet.
-	for (int attempt = 0; attempt < 4; attempt++) {
-		snooze(attempt == 0 ? 1000000 : 3000000);
-		if (atomic_get(&sBootWatchdogCompleted) != 0)
-			return 0;
-
-		void* settings = load_driver_settings("kernel");
-		if (settings == NULL)
-			continue;
-
-		const char* value = get_driver_parameter(settings,
-			"boot_watchdog_timeout", NULL, NULL);
-		if (value != NULL) {
-			char* end = NULL;
-			long seconds = strtol(value, &end, 10);
-			if (end != NULL && *end == '\0') {
-				if (seconds <= 0)
-					timeout = -1;
-				else
-					timeout = (bigtime_t)seconds * 1000000LL;
-			}
-		}
-		unload_driver_settings(settings);
-		break;
-	}
-
-	if (timeout <= 0)
-		return 0;
-
-	while (atomic_get(&sBootWatchdogCompleted) == 0
-		&& system_time() - start < timeout) {
-		snooze(1000000);
-	}
-
-	if (atomic_get(&sBootWatchdogCompleted) != 0)
-		return 0;
-
-	debug_start_screen_debug_output();
-
-	const int32 stage = sBootStage;
-	dprintf("boot watchdog: boot did not finish within %" B_PRId64 " s\n",
-		timeout / 1000000);
-	if (stage >= 0 && stage < (int32)B_COUNT_OF(kBootStageNames))
-		dprintf("boot watchdog: stalled while %s\n", kBootStageNames[stage]);
-
-	int32 cpuCount = smp_get_num_cpus();
-	for (int32 cpu = 0; cpu < cpuCount; cpu++) {
-		Thread* thread = gCPU[cpu].running_thread;
-		dprintf("boot watchdog: cpu%" B_PRId32 ": %s\n", cpu,
-			thread != NULL ? thread->name : "idle");
-	}
-
-	panic("boot watchdog: the boot did not complete\n");
-	return 0;
-}
-
-
-// Temporary bring-up diagnostic: print what each CPU is running so a silent
-// stall names its own thread. Remove with the other stall instrumentation.
-static char sStallDumpBuffer[16384];
-
-
-// Print the dump sections, alternating so that each dump fits on the screen.
-static void
-_dump_stall_sections(int32 tick)
-{
-	if ((tick / 15) % 2 == 0) {
-		kernel_dump_threads(false);
-		kernel_dump_waiting_semaphores();
-	} else {
-		block_cache_dump_open_transactions();
-		kernel_dump_threads(true);
-	}
-	legacy_driver_dump_lock();
-}
-
-
-// Write a dump to the boot volume, bypassing syslog_daemon. The file is
-// appended to, with a header per dump, so consecutive dumps stay comparable.
-static void
-_write_stall_dump(int32 tick, const char* data, size_t length)
-{
-	int fd = _kern_open(-1, "/boot/system/var/log/stall-dump.txt",
-		O_WRONLY | O_CREAT, 0644);
-	if (fd < 0) {
-		dprintf("stall heartbeat: opening the dump file failed: %s\n",
-			strerror(fd));
-		return;
-	}
-
-	char header[128];
-	int headerLength = snprintf(header, sizeof(header),
-		"\n--- stall dump: tick %" B_PRId32 ", uptime %" B_PRId64 "us ---\n",
-		tick, system_time());
-
-	// O_APPEND alone does not place the write, so seek to the end explicitly.
-	off_t position = _kern_seek(fd, 0, SEEK_END);
-	ssize_t written = -1;
-	if (position >= 0) {
-		_kern_write(fd, position, header, headerLength);
-		written = _kern_write(fd, position + headerLength, data, length);
-	}
-	_kern_close(fd);
-
-	if (written != (ssize_t)length) {
-		dprintf("stall heartbeat: dump write returned %ld of %lu\n",
-			(long)written, (unsigned long)length);
-	}
-}
-
-
-static int32
-stall_heartbeat(void* /*unused*/)
-{
-	dprintf("stall heartbeat: running\n");
-	for (int32 tick = 0; tick < 90; tick++) {
-		snooze(tick < 4 ? 5000000 : 20000000);
-		int32 cpuCount = smp_get_num_cpus();
-		char buffer[256];
-		buffer[0] = '\0';
-		int32 length = 0;
-		for (int32 cpu = 0; cpu < cpuCount; cpu++) {
-			Thread* thread = gCPU[cpu].running_thread;
-			length += snprintf(buffer + length, sizeof(buffer) - length,
-				" cpu%" B_PRId32 ":%s", cpu,
-				thread != NULL ? thread->name : "idle");
-			if (length >= (int32)sizeof(buffer) - 64)
-				break;
-		}
-		dprintf("heartbeat %" B_PRId32 ":%s\n", tick, buffer);
-
-		// When the boot is stuck, the running threads are all idle; what
-		// matters then is which threads are blocked, on what, and which
-		// transactions never ended. Collect a dump into a buffer and try to
-		// write it to the boot volume, since the syslog has stayed empty on
-		// the stalled boots, then print the same dump to the screen.
-		if (tick == 10 || (tick > 10 && tick % 15 == 0)) {
-			debug_dump_capture(sStallDumpBuffer, sizeof(sStallDumpBuffer));
-			_dump_stall_sections(tick);
-			_write_stall_dump(tick, sStallDumpBuffer, debug_dump_end());
-
-			// Force everything, including whatever syslog_daemon still has
-			// buffered, out to the boot volume, so a power-off after a stall
-			// leaves the data on the card.
-			status_t syncStatus = _kern_sync();
-			if (syncStatus != B_OK) {
-				dprintf("stall heartbeat: sync failed: %s\n",
-					strerror(syncStatus));
-			}
-
-			_dump_stall_sections(tick);
-		}
-	}
-	return 0;
-}
-
-
 static int32
 main2(void* /*unused*/)
 {
@@ -499,17 +301,6 @@ main2(void* /*unused*/)
 		SYSTEM_PROFILE_INTERVAL);
 #endif
 	boot_splash_init(sKernelArgs.boot_splash);
-
-	sBootStage = 0;
-	thread_id watchdogThread = spawn_kernel_thread(&boot_watchdog,
-		"boot watchdog", B_NORMAL_PRIORITY, NULL);
-	if (watchdogThread >= B_OK)
-		resume_thread(watchdogThread);
-
-	thread_id heartbeatThread = spawn_kernel_thread(&stall_heartbeat,
-		"stall heartbeat", B_LOW_PRIORITY, NULL);
-	if (heartbeatThread >= B_OK)
-		resume_thread(heartbeatThread);
 
 	commpage_init_post_cpus();
 #ifdef _COMPAT_MODE
@@ -542,12 +333,10 @@ main2(void* /*unused*/)
 	/* bootstrap all the filesystems */
 	TRACE("Bootstrap file systems\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_2_BOOTSTRAP_FS);
-	sBootStage = 1;
 	vfs_bootstrap_file_systems();
 
 	TRACE("Init Device Manager\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_3_INIT_DEVICES);
-	sBootStage = 2;
 	device_manager_init(&sKernelArgs);
 
 	TRACE("Add preloaded old-style drivers\n");
@@ -557,7 +346,6 @@ main2(void* /*unused*/)
 
 	TRACE("Mount boot file system\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_4_MOUNT_BOOT_FS);
-	sBootStage = 3;
 	vfs_mount_boot_file_system(&sKernelArgs);
 
 #if ENABLE_SWAP_SUPPORT
@@ -567,12 +355,10 @@ main2(void* /*unused*/)
 
 	// CPU specific modules may now be available
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_5_INIT_CPU_MODULES);
-	sBootStage = 4;
 	cpu_init_post_modules(&sKernelArgs);
 
 	TRACE("vm_init_post_modules\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_6_INIT_VM_MODULES);
-	sBootStage = 5;
 	vm_init_post_modules(&sKernelArgs);
 
 	TRACE("debug_init_post_modules\n");
@@ -582,7 +368,6 @@ main2(void* /*unused*/)
 	device_manager_init_post_modules(&sKernelArgs);
 
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_7_RUN_BOOT_SCRIPT);
-	sBootStage = 8;
 	boot_splash_uninit();
 		// NOTE: We could introduce a syscall to draw more icons indicating
 		// stages in the boot script itself. Then we should not free the image.
@@ -622,9 +407,6 @@ main2(void* /*unused*/)
 				args[0], thread);
 		}
 	}
-
-	// The kernel has done its part; userland stalls are a different problem.
-	atomic_set(&sBootWatchdogCompleted, 1);
 
 	return 0;
 }

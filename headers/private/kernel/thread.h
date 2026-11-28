@@ -96,11 +96,6 @@ int32 thread_used_threads(void);
 
 const char* thread_state_to_text(Thread* thread, int32 state);
 
-// Diagnostics: print blocked threads the way the debugger's "threads" command
-// does, from a normal kernel thread. kernelOnly selects the kernel team's
-// threads instead of every other team's.
-void kernel_dump_threads(bool kernelOnly);
-
 int32 thread_get_io_priority(thread_id id);
 void thread_set_io_priority(int32 priority);
 

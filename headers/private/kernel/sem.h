@@ -34,9 +34,6 @@ extern sem_id create_sem_etc(int32 count, const char *name, team_id owner);
 
 extern const char* sem_get_name_unsafe(sem_id id);
 
-// Diagnostics: print the semaphores that have threads waiting on them.
-extern void kernel_dump_waiting_semaphores(void);
-
 /* user calls */
 sem_id _user_create_sem(int32 count, const char *name);
 status_t _user_delete_sem(sem_id id);
