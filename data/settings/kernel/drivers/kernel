@@ -1,3 +1,7 @@
+debug_screen true
+	# Displays the kernel debug output on screen while booting, instead of the
+	# boot logo. Temporary: this image is a bring-up build.
+
 #disable_smp true
 	# Disables multiprocessor support, which is enabled by default.
 
