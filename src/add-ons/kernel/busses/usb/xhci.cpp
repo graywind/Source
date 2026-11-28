@@ -294,7 +294,11 @@ init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
 
 	bus->pci = NULL;
 	bus->device = NULL;
-	bus->trb_prefetch_quirk = false;
+	// The DWC3 core behind this node reports completion events for TRBs that
+	// are no longer on the ring when several devices are active ("TRB … was
+	// not found in the endpoint", "Missed service"), the same stale-prefetch
+	// behaviour the VL805 workaround covers. Pad the TRB arrays for it.
+	bus->trb_prefetch_quirk = true;
 	return B_OK;
 }
 
