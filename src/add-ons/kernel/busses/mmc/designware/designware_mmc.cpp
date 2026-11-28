@@ -204,6 +204,35 @@ get_ciu_rate(fdt_device_module_info* module, fdt_device* dev)
 // #pragma mark - DwMmc
 
 
+// Temporary bring-up diagnostics: record the transfer in flight so it can be
+// named if one never completes. Remove once the storage stall is understood.
+static volatile bool sTransferActive = false;
+static volatile bool sTransferReported = false;
+static volatile bigtime_t sTransferStart = 0;
+static char sTransferDescription[192];
+static bool sMonitorSpawned = false;
+
+
+static int32
+transfer_monitor(void*)
+{
+	while (true) {
+		snooze(5000000);
+		if (!sTransferActive || sTransferReported)
+			continue;
+
+		bigtime_t elapsed = system_time() - sTransferStart;
+		if (elapsed < 30000000)
+			continue;
+
+		dprintf("dw_mmc: transfer outstanding for %lld ms: %s\n",
+			(long long)(elapsed / 1000), sTransferDescription);
+		sTransferReported = true;
+	}
+	return 0;
+}
+
+
 class DwMmc {
 public:
 								DwMmc();
@@ -215,6 +244,8 @@ public:
 			status_t			ExecuteCommand(uint8 command, uint32 argument,
 									uint32* response);
 			status_t			DoIO(uint8 command, IOOperation* operation,
+									bool offsetAsSectors);
+			status_t			_DoIO(uint8 command, IOOperation* operation,
 									bool offsetAsSectors);
 			void				SetScanSemaphore(sem_id sem);
 			void				SetBusWidth(int width);
@@ -424,6 +455,13 @@ DwMmc::Init(device_node* fdtNode)
 		return status;
 	}
 	fInterruptInstalled = true;
+
+	if (!sMonitorSpawned) {
+		sMonitorSpawned = true;
+		if (spawn_kernel_thread(transfer_monitor, "dw_mmc monitor",
+				B_LOW_PRIORITY, NULL) < B_OK)
+			ERROR("could not start the transfer monitor\n");
+	}
 
 	_Write(DW_MMC_INTMASK, DW_MMC_INT_CD | DW_MMC_INT_CMD_DONE
 		| DW_MMC_INT_DTO | DW_MMC_INT_CMD_ERROR | DW_MMC_INT_DATA_ERROR);
@@ -840,6 +878,29 @@ DwMmc::_SyncDataVectors(IOOperation* operation)
 
 status_t
 DwMmc::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
+{
+	snprintf(sTransferDescription, sizeof(sTransferDescription),
+		"%s command %u offset %lld length %llu vectors %u",
+		operation->IsWrite() ? "write" : "read", command,
+		(long long)operation->Offset(),
+		(unsigned long long)operation->Length(), operation->VecCount());
+	sTransferStart = system_time();
+	sTransferReported = false;
+	sTransferActive = true;
+
+	status_t status = _DoIO(command, operation, offsetAsSectors);
+
+	sTransferActive = false;
+	if (status != B_OK) {
+		dprintf("dw_mmc: transfer failed (%s): %s\n", strerror(status),
+			sTransferDescription);
+	}
+	return status;
+}
+
+
+status_t
+DwMmc::_DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 {
 	off_t offset = operation->Offset();
 	if (offset % kBlockSize != 0 || operation->Length() % kBlockSize != 0)
