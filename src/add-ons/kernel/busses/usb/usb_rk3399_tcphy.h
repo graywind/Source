@@ -17,7 +17,7 @@
 #include <OS.h>
 
 
-#define RK3399_CRU_BASE			0xff750000
+#define RK3399_CRU_BASE			0xff760000
 #define RK3399_PMU_BASE			0xff310000
 #define RK3399_TCPHY0_BASE		0xff7c0000
 #define RK3399_TCPHY0_SIZE		0x40000
