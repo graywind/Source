@@ -108,6 +108,46 @@
 #define MALI_MMU_TABLES		(4 * B_PAGE_SIZE)
 #define MALI_GPU_VA				0x00080000
 
+// P3: one write-value job in the same page as its target word.
+#define MALI_CHAIN_OFFSET		0x00
+#define MALI_TARGET_OFFSET		0x100
+
+// Job manager registers.
+#define GPU_JOB_INT_RAWSTAT		0x1000
+#define GPU_JOB_INT_CLEAR		0x1004
+#define GPU_JOB_INT_MASK		0x1008
+#define GPU_JOB_INT_STAT		0x100c
+#define GPU_JOB_INT_JS_STATE	0x1010
+
+#define GPU_JS(n)				(0x1800 + (n) * 0x80)
+#define JS_AFFINITY				0x10
+#define JS_CONFIG				0x18
+#define JS_STATUS				0x24
+#define JS_HEAD_NEXT			0x40
+#define JS_AFFINITY_NEXT		0x50
+#define JS_CONFIG_NEXT			0x58
+#define JS_COMMAND_NEXT			0x60
+
+#define JS_COMMAND_START		1
+// AS0, clean+invalidate on both ends, priority 0 (the observed Debian value).
+#define JS_CONFIG_VALUE			0x00003300
+
+// Mesa's Midgard v5 job header and write-value payload (MIT format; the kernel
+// only builds a known-good chain of its own for the P3 test).
+struct mali_job_header {
+	uint32	exception_status;
+	uint32	first_incomplete_task;
+	uint64	fault_pointer;
+	uint32	flags;
+	uint16	dependency1;
+	uint16	dependency2;
+	uint64	next;
+} __attribute__((packed));
+
+#define MALI_JOB_64BIT			(1u << 0)
+#define MALI_JOB_TYPE_WRITE_VALUE	(2u << 1)
+#define MALI_WRITE_VALUE_ZERO	3
+
 // Attribute set observed on Debian: index 0 non-cacheable 0x88, index 1
 // cacheable 0x8d, index 2 device 0x88.
 #define MALI_AS_MEMATTR			0x00888d88
@@ -619,6 +659,72 @@ setup_mmu(mali_cookie* cookie)
 
 
 static bool
+submit_write_value(mali_cookie* cookie)
+{
+	const uint32 slot = 0;
+	const uint64 chainVa = cookie->gpuVa + MALI_CHAIN_OFFSET;
+	const uint64 targetVa = cookie->gpuVa + MALI_TARGET_OFFSET;
+
+	uint8* descriptor = (uint8*)cookie->bo + MALI_CHAIN_OFFSET;
+	memset(descriptor, 0, 64);
+	struct mali_job_header* header = (struct mali_job_header*)descriptor;
+	header->flags = MALI_JOB_64BIT | MALI_JOB_TYPE_WRITE_VALUE;
+	header->fault_pointer = cookie->gpuVa + MALI_TARGET_OFFSET;
+	*(uint64*)(descriptor + 0x20) = targetVa;
+	*(uint32*)(descriptor + 0x28) = MALI_WRITE_VALUE_ZERO;
+	*(uint32*)((uint8*)cookie->bo + MALI_TARGET_OFFSET) = 0xdeadbeef;
+
+	cache_clean_invalidate(descriptor, 64);
+	cache_clean_invalidate((uint8*)cookie->bo + MALI_TARGET_OFFSET, 4);
+
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_AFFINITY, 0xf);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_AFFINITY_NEXT, 0xf);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_CONFIG, JS_CONFIG_VALUE);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_CONFIG_NEXT, JS_CONFIG_VALUE);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_HEAD_NEXT, chainVa);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND_NEXT, JS_COMMAND_START);
+
+	bool done = false;
+	bool error = false;
+	bigtime_t deadline = system_time() + 1000 * 1000;
+	for (;;) {
+		const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
+		if ((raw & (1u << (16 + slot))) != 0) {
+			error = true;
+			break;
+		}
+		if ((raw & (1u << slot)) != 0) {
+			done = true;
+			break;
+		}
+		if (system_time() >= deadline)
+			break;
+		snooze(100);
+	}
+
+	const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
+	const uint32 stat = reg_read(cookie->gpu, GPU_JOB_INT_STAT);
+	const uint32 status = reg_read(cookie->gpu, GPU_JS(slot) + JS_STATUS);
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
+	const uint32 jsState = reg_read(cookie->gpu, GPU_JOB_INT_JS_STATE);
+
+	cache_clean_invalidate(cookie->bo, cookie->boSize);
+	const uint32 value = *(uint32*)((uint8*)cookie->bo + MALI_TARGET_OFFSET);
+
+	say(cookie, "job: slot %" B_PRIu32 " chain %#" B_PRIx64 " target %#"
+		B_PRIx64 " value %#08" B_PRIx32 " -> %#08" B_PRIx32 "\n", slot,
+		chainVa, targetVa, (uint32)0xdeadbeef, value);
+	say(cookie, "job: rawstat %#08" B_PRIx32 " stat %#08" B_PRIx32
+		" JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32 " -> %s\n",
+		raw, stat, status, jsState,
+		done ? "done" : (error ? "ERROR" : "TIMEOUT"));
+
+	return done && value == 0;
+}
+
+
+static bool
 bring_up(mali_cookie* cookie, bool full)
 {
 	if (!power_on(cookie)) {
@@ -670,6 +776,26 @@ run_mmu(mali_cookie* cookie)
 		say(cookie, "P2 done; AS0 maps one page\n");
 	else
 		say(cookie, "P2 stopped: MMU setup failed\n");
+}
+
+
+static void
+run_job(mali_cookie* cookie)
+{
+	cookie->reportLength = 0;
+
+	if (!bring_up(cookie, true)) {
+		say(cookie, "P3 stopped: bring-up failed\n");
+		return;
+	}
+	if (!setup_mmu(cookie)) {
+		say(cookie, "P3 stopped: MMU setup failed\n");
+		return;
+	}
+	if (submit_write_value(cookie))
+		say(cookie, "P3 done; write-value job completed and read back\n");
+	else
+		say(cookie, "P3 failed; see the job lines\n");
 }
 
 
@@ -901,11 +1027,13 @@ execute_command(mali_cookie* cookie, char* command)
 		run_p1(cookie, true);
 	else if (strcmp(command, "mmu") == 0)
 		run_mmu(cookie);
+	else if (strcmp(command, "job") == 0)
+		run_job(cookie);
 	else if (strcmp(command, "off") == 0)
 		run_off(cookie);
 	else {
 		cookie->reportLength = 0;
-		say(cookie, "unknown command '%s'; use on, p1, mmu or off\n",
+		say(cookie, "unknown command '%s'; use on, p1, mmu, job or off\n",
 			command);
 	}
 }
