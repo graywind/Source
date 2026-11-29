@@ -61,8 +61,11 @@
 #define GPU_INT_RAWSTAT			0x20
 #define GPU_INT_CLEAR			0x24
 #define GPU_INT_MASK			0x28
+#define GPU_INT_STAT			0x2c
 #define GPU_CMD					0x30
 #define GPU_STATUS				0x34
+#define GPU_FAULT_STATUS		0x3c
+#define GPU_FAULT_ADDRESS		0x40
 #define GPU_THREAD_MAX_THREADS	0xa0
 #define GPU_THREAD_MAX_WORKGROUP 0xa4
 #define GPU_THREAD_MAX_BARRIER	0xa8
@@ -97,11 +100,19 @@
 #define AS_MEMATTR				0x08
 #define AS_COMMAND				0x18
 #define AS_FAULTSTATUS			0x1c
+#define AS_FAULTADDRESS			0x20
 #define AS_STATUS				0x28
 #define AS_TRANSCFG				0x30
+#define AS_FAULTEXTRA			0x38
 
 #define AS_COMMAND_UPDATE		1
 #define AS_STATUS_ACTIVE		(1u << 0)
+
+// MMU interrupt block (one bit per address space).
+#define GPU_MMU_INT_RAWSTAT		0x2000
+#define GPU_MMU_INT_CLEAR		0x2004
+#define GPU_MMU_INT_MASK		0x2008
+#define GPU_MMU_INT_STAT		0x200c
 
 // P2 test mapping: one 4 KiB page of a 64 KiB buffer at GPU VA 0x80000.
 #define MALI_BO_SIZE			(64 * 1024)
@@ -122,6 +133,7 @@
 #define GPU_JS(n)				(0x1800 + (n) * 0x80)
 #define JS_AFFINITY				0x10
 #define JS_CONFIG				0x18
+#define JS_COMMAND				0x20
 #define JS_STATUS				0x24
 #define JS_HEAD_NEXT			0x40
 #define JS_AFFINITY_NEXT		0x50
@@ -129,6 +141,7 @@
 #define JS_COMMAND_NEXT			0x60
 
 #define JS_COMMAND_START		1
+#define JS_COMMAND_HARD_STOP	3
 // AS0, clean+invalidate on both ends, priority 0 (the observed Debian value).
 #define JS_CONFIG_VALUE			0x00003300
 
@@ -658,12 +671,27 @@ setup_mmu(mali_cookie* cookie)
 }
 
 
+struct job_status {
+	bool	done;
+	bool	error;
+	uint32	raw;
+	uint32	stat;
+	uint32	jsStatus;
+	uint32	jsState;
+};
+
+
+// Build and run one write-value job. The descriptor lives at the start of the
+// BO; the target can be any GPU address the caller chooses (a mapped word for
+// the normal test, an unmapped one for the fault test).
 static bool
-submit_write_value(mali_cookie* cookie)
+submit_write_value_job(mali_cookie* cookie, uint64 targetVa,
+	struct job_status* status, uint32* _value)
 {
 	const uint32 slot = 0;
 	const uint64 chainVa = cookie->gpuVa + MALI_CHAIN_OFFSET;
-	const uint64 targetVa = cookie->gpuVa + MALI_TARGET_OFFSET;
+
+	memset(status, 0, sizeof(*status));
 
 	uint8* descriptor = (uint8*)cookie->bo + MALI_CHAIN_OFFSET;
 	memset(descriptor, 0, 64);
@@ -685,17 +713,15 @@ submit_write_value(mali_cookie* cookie)
 	reg_write64(cookie->gpu, GPU_JS(slot) + JS_HEAD_NEXT, chainVa);
 	reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND_NEXT, JS_COMMAND_START);
 
-	bool done = false;
-	bool error = false;
 	bigtime_t deadline = system_time() + 1000 * 1000;
 	for (;;) {
 		const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
 		if ((raw & (1u << (16 + slot))) != 0) {
-			error = true;
+			status->error = true;
 			break;
 		}
 		if ((raw & (1u << slot)) != 0) {
-			done = true;
+			status->done = true;
 			break;
 		}
 		if (system_time() >= deadline)
@@ -703,24 +729,16 @@ submit_write_value(mali_cookie* cookie)
 		snooze(100);
 	}
 
-	const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
-	const uint32 stat = reg_read(cookie->gpu, GPU_JOB_INT_STAT);
-	const uint32 status = reg_read(cookie->gpu, GPU_JS(slot) + JS_STATUS);
+	status->raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
+	status->stat = reg_read(cookie->gpu, GPU_JOB_INT_STAT);
+	status->jsStatus = reg_read(cookie->gpu, GPU_JS(slot) + JS_STATUS);
 	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
-	const uint32 jsState = reg_read(cookie->gpu, GPU_JOB_INT_JS_STATE);
+	status->jsState = reg_read(cookie->gpu, GPU_JOB_INT_JS_STATE);
 
 	cache_clean_invalidate(cookie->bo, cookie->boSize);
-	const uint32 value = *(uint32*)((uint8*)cookie->bo + MALI_TARGET_OFFSET);
+	*_value = *(uint32*)((uint8*)cookie->bo + MALI_TARGET_OFFSET);
 
-	say(cookie, "job: slot %" B_PRIu32 " chain %#" B_PRIx64 " target %#"
-		B_PRIx64 " value %#08" B_PRIx32 " -> %#08" B_PRIx32 "\n", slot,
-		chainVa, targetVa, (uint32)0xdeadbeef, value);
-	say(cookie, "job: rawstat %#08" B_PRIx32 " stat %#08" B_PRIx32
-		" JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32 " -> %s\n",
-		raw, stat, status, jsState,
-		done ? "done" : (error ? "ERROR" : "TIMEOUT"));
-
-	return done && value == 0;
+	return status->done;
 }
 
 
@@ -792,10 +810,132 @@ run_job(mali_cookie* cookie)
 		say(cookie, "P3 stopped: MMU setup failed\n");
 		return;
 	}
-	if (submit_write_value(cookie))
+
+	struct job_status status;
+	uint32 value = 0;
+	const uint64 targetVa = cookie->gpuVa + MALI_TARGET_OFFSET;
+	bool done = submit_write_value_job(cookie, targetVa, &status, &value);
+
+	say(cookie, "job: slot 0 chain %#" B_PRIx64 " target %#" B_PRIx64
+		" value %#08" B_PRIx32 " -> %#08" B_PRIx32 "\n",
+		cookie->gpuVa + MALI_CHAIN_OFFSET, targetVa, (uint32)0xdeadbeef,
+		value);
+	say(cookie, "job: rawstat %#08" B_PRIx32 " stat %#08" B_PRIx32
+		" JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32 " -> %s\n",
+		status.raw, status.stat, status.jsStatus, status.jsState,
+		status.done ? "done" : (status.error ? "ERROR" : "TIMEOUT"));
+
+	if (done && value == 0)
 		say(cookie, "P3 done; write-value job completed and read back\n");
 	else
 		say(cookie, "P3 failed; see the job lines\n");
+}
+
+
+static bool
+recover_gpu(mali_cookie* cookie)
+{
+	if (!soft_reset(cookie)) {
+		say(cookie, "recover: reset failed\n");
+		return false;
+	}
+	power_units(cookie);
+	configure(cookie);
+	if (!setup_mmu(cookie)) {
+		say(cookie, "recover: MMU setup failed\n");
+		return false;
+	}
+
+	struct job_status status;
+	uint32 value = 0;
+	bool done = submit_write_value_job(cookie,
+		cookie->gpuVa + MALI_TARGET_OFFSET, &status, &value);
+	say(cookie, "recover: valid job %s, target %#08" B_PRIx32
+		" -> %#08" B_PRIx32 " (JS_STATUS %#08" B_PRIx32 ")\n",
+		done ? "done" : "failed", (uint32)0xdeadbeef, value,
+		status.jsStatus);
+	return done && value == 0;
+}
+
+
+static void
+run_fault(mali_cookie* cookie)
+{
+	cookie->reportLength = 0;
+
+	if (!bring_up(cookie, true)) {
+		say(cookie, "P4 stopped: bring-up failed\n");
+		return;
+	}
+	if (!setup_mmu(cookie)) {
+		say(cookie, "P4 stopped: MMU setup failed\n");
+		return;
+	}
+
+	// Keep every GPU interrupt masked so a fault cannot reach an unhandled
+	// IRQ; the raw status registers still record it.
+	reg_write(cookie->gpu, GPU_INT_MASK, 0);
+	reg_write(cookie->gpu, GPU_JOB_INT_MASK, 0);
+	reg_write(cookie->gpu, GPU_MMU_INT_MASK, 0);
+	reg_write(cookie->gpu, GPU_INT_CLEAR, 0xffffffff);
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u);
+	reg_write(cookie->gpu, GPU_MMU_INT_CLEAR, 0xffffffff);
+
+	// The second page of the buffer is deliberately unmapped.
+	const uint64 badTarget = cookie->gpuVa + 0x2000;
+	struct job_status status;
+	uint32 value = 0;
+	submit_write_value_job(cookie, badTarget, &status, &value);
+
+	const uint32 asBase = GPU_AS(0);
+	const uint32 gpuRaw = reg_read(cookie->gpu, GPU_INT_RAWSTAT);
+	const uint32 faultStatus = reg_read(cookie->gpu, GPU_FAULT_STATUS);
+	const uint64 faultAddress = reg_read64(cookie->gpu, GPU_FAULT_ADDRESS);
+	const uint32 mmuRaw = reg_read(cookie->gpu, GPU_MMU_INT_RAWSTAT);
+	const uint32 mmuStat = reg_read(cookie->gpu, GPU_MMU_INT_STAT);
+	const uint32 asFault = reg_read(cookie->gpu, asBase + AS_FAULTSTATUS);
+	const uint64 asAddress
+		= reg_read64(cookie->gpu, asBase + AS_FAULTADDRESS);
+	const uint64 asExtra = reg_read64(cookie->gpu, asBase + AS_FAULTEXTRA);
+
+	say(cookie, "fault: target %#" B_PRIx64 " (unmapped); job %s%s%s\n",
+		badTarget, status.done ? "done " : "",
+		status.error ? "ERROR " : "",
+		(!status.done && !status.error) ? "WATCHDOG" : "");
+	say(cookie, "fault: rawstat %#08" B_PRIx32 " stat %#08" B_PRIx32
+		" JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32 "\n",
+		status.raw, status.stat, status.jsStatus, status.jsState);
+	say(cookie, "fault: GPU_INT_RAWSTAT %#08" B_PRIx32
+		" GPU_FAULT_STATUS %#08" B_PRIx32 " GPU_FAULT_ADDRESS %#"
+		B_PRIx64 "\n", gpuRaw, faultStatus, faultAddress);
+	say(cookie, "fault: MMU_RAWSTAT %#08" B_PRIx32 " MMU_STAT %#08"
+		B_PRIx32 " AS0_FAULTSTATUS %#08" B_PRIx32 " AS0_ADDRESS %#"
+		B_PRIx64 " extra %#" B_PRIx64 "\n", mmuRaw, mmuStat, asFault,
+		asAddress, asExtra);
+
+	if (!status.done && !status.error) {
+		// Watchdog expired: stop the slot before resetting.
+		reg_write(cookie->gpu, GPU_JS(0) + JS_COMMAND,
+			JS_COMMAND_HARD_STOP);
+		snooze(1000);
+		say(cookie, "fault: watchdog hard-stop, JS_STATUS %#08" B_PRIx32
+			" JS_STATE %#08" B_PRIx32 "\n",
+			reg_read(cookie->gpu, GPU_JS(0) + JS_STATUS),
+			reg_read(cookie->gpu, GPU_JOB_INT_JS_STATE));
+	}
+
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u);
+	reg_write(cookie->gpu, GPU_INT_CLEAR, 0xffffffff);
+	reg_write(cookie->gpu, GPU_MMU_INT_CLEAR, 0xffffffff);
+
+	bool fault = status.error || (!status.done && !status.error)
+		|| asFault != 0 || gpuRaw != 0 || faultStatus != 0;
+	say(cookie, "fault: %s; resetting\n", fault ? "captured" : "NOT captured");
+
+	if (recover_gpu(cookie))
+		say(cookie, "P4 done; fault captured and GPU recovered\n");
+	else
+		say(cookie, "P4 failed; recovery did not complete\n");
 }
 
 
@@ -1029,12 +1169,14 @@ execute_command(mali_cookie* cookie, char* command)
 		run_mmu(cookie);
 	else if (strcmp(command, "job") == 0)
 		run_job(cookie);
+	else if (strcmp(command, "fault") == 0)
+		run_fault(cookie);
 	else if (strcmp(command, "off") == 0)
 		run_off(cookie);
 	else {
 		cookie->reportLength = 0;
-		say(cookie, "unknown command '%s'; use on, p1, mmu, job or off\n",
-			command);
+		say(cookie, "unknown command '%s'; use on, p1, mmu, job, fault"
+			" or off\n", command);
 	}
 }
 
