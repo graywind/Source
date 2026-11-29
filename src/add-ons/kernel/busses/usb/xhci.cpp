@@ -131,7 +131,6 @@ typedef struct {
 
 	pci_info pciinfo;
 	bool trb_prefetch_quirk;
-	bool write64_hi_lo_quirk;
 	bool broken_port_ped_quirk;
 	phys_addr_t dwc3;
 
@@ -301,10 +300,10 @@ init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
 	// not found in the endpoint", "Missed service"), the same stale-prefetch
 	// behaviour the VL805 workaround covers. Pad the TRB arrays for it.
 	bus->trb_prefetch_quirk = true;
-	// DWC3's xHCI register block latches the high word of a 64-bit register
-	// after the low one only if it is written first, and revisions up to
-	// 3.00a cannot disable a port at all.
-	bus->write64_hi_lo_quirk = true;
+	// DWC3's xHCI register block keeps the original low-then-high order for
+	// 64-bit registers; only its ERSTBA is known to want the high word first,
+	// and this board accepts both. Revisions up to 3.00a cannot disable a port
+	// at all.
 	bus->broken_port_ped_quirk = revision != 0 && revision <= 0x300a;
 	bus->dwc3 = revision != 0 ? (phys_addr_t)address : 0;
 	return B_OK;
@@ -330,8 +329,8 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_ERROR;
 
 	XHCI *xhci = new(std::nothrow) XHCI(&bus->pciinfo, bus->pci, bus->device,
-		stack, node, bus->trb_prefetch_quirk, bus->write64_hi_lo_quirk,
-		bus->broken_port_ped_quirk, bus->dwc3);
+		stack, node, bus->trb_prefetch_quirk, bus->broken_port_ped_quirk,
+		bus->dwc3);
 	if (xhci == NULL) {
 		return B_NO_MEMORY;
 	}
@@ -685,8 +684,8 @@ module_info* modules[] = {
 
 
 XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Stack *stack,
-	device_node* node, bool trbPrefetchQuirk, bool write64HiLoQuirk,
-	bool brokenPortPedQuirk, phys_addr_t dwc3)
+	device_node* node, bool trbPrefetchQuirk, bool brokenPortPedQuirk,
+	phys_addr_t dwc3)
 	:	BusManager(stack, node),
 		fRegisterArea(-1),
 		fRegisters(NULL),
@@ -703,7 +702,6 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 				&& info->device_id == PCI_DEVICE_VIA_VL805_XHCI)
 			? XHCI_TRB_PREFETCH_PAD : 0),
 		fRingStride(XHCI_ENDPOINT_RING_SIZE + fTrbPad),
-		fWrite64HiLo(write64HiLoQuirk),
 		fBrokenPortPed(brokenPortPedQuirk),
 		fDwc3(dwc3),
 		fErstArea(-1),
@@ -1116,15 +1114,13 @@ XHCI::Start()
 	}
 
 	TRACE("setting DCBAAP %" B_PRIxPHYSADDR "\n", dmaAddress);
-	WriteOpReg64(XHCI_DCBAAP_LO, XHCI_DCBAAP_HI, dmaAddress);
+	WriteOpReg(XHCI_DCBAAP_LO, (uint32)dmaAddress);
+	WriteOpReg(XHCI_DCBAAP_HI, (uint32)(dmaAddress >> 32));
 
-	// allocate Event Ring Segment Table. The command ring needs the same
-	// prefetch padding as the endpoint rings (VL805/DWC3): without it the
-	// controller can prefetch past the Link TRB and lose the first command
-	// (Enable Slot), which then times out.
+	// allocate Event Ring Segment Table
 	uint8 *addr;
 	fErstArea = fStack->AllocateArea((void **)&addr, &dmaAddress,
-		(XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS + fTrbPad) * sizeof(xhci_trb)
+		(XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS) * sizeof(xhci_trb)
 		+ sizeof(xhci_erst_element),
 		"USB XHCI ERST CMD_RING and EVENT_RING Area");
 
@@ -1134,8 +1130,8 @@ XHCI::Start()
 		return B_ERROR;
 	}
 	fErst = (xhci_erst_element *)addr;
-	memset(fErst, 0, (XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS + fTrbPad)
-		* sizeof(xhci_trb) + sizeof(xhci_erst_element));
+	memset(fErst, 0, (XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS) * sizeof(xhci_trb)
+		+ sizeof(xhci_erst_element));
 
 	// fill with Event Ring Segment Base Address and Event Ring Segment Size
 	fErst->rs_addr = dmaAddress + sizeof(xhci_erst_element);
@@ -1151,10 +1147,12 @@ XHCI::Start()
 	WriteRunReg32(XHCI_ERSTSZ(0), XHCI_ERSTS_SET(1));
 
 	TRACE("setting ERDP addr = 0x%" B_PRIx64 "\n", fErst->rs_addr);
-	WriteRunReg64(XHCI_ERDP_LO(0), XHCI_ERDP_HI(0), fErst->rs_addr);
+	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)fErst->rs_addr);
+	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(fErst->rs_addr >> 32));
 
 	TRACE("setting ERST base addr = 0x%" B_PRIxPHYSADDR "\n", dmaAddress);
-	WriteRunReg64(XHCI_ERSTBA_LO(0), XHCI_ERSTBA_HI(0), dmaAddress);
+	WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)dmaAddress);
+	WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(dmaAddress >> 32));
 
 	dmaAddress += sizeof(xhci_erst_element) + XHCI_MAX_EVENTS
 		* sizeof(xhci_trb);
@@ -1162,15 +1160,18 @@ XHCI::Start()
 	// Make sure the Command Ring is stopped
 	if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0) {
 		TRACE_ALWAYS("Command Ring is running, send stop/cancel\n");
-		WriteOpReg64(XHCI_CRCR_LO, XHCI_CRCR_HI, CRCR_CS);
-		WriteOpReg64(XHCI_CRCR_LO, XHCI_CRCR_HI, CRCR_CA);
+		WriteOpReg(XHCI_CRCR_LO, CRCR_CS);
+		WriteOpReg(XHCI_CRCR_HI, 0);
+		WriteOpReg(XHCI_CRCR_LO, CRCR_CA);
+		WriteOpReg(XHCI_CRCR_HI, 0);
 		snooze(1000);
 		if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0) {
 			TRACE_ERROR("Command Ring still running after stop/cancel\n");
 		}
 	}
 	TRACE("setting CRCR addr = 0x%" B_PRIxPHYSADDR "\n", dmaAddress);
-	WriteOpReg64(XHCI_CRCR_LO, XHCI_CRCR_HI, dmaAddress | CRCR_RCS);
+	WriteOpReg(XHCI_CRCR_LO, (uint32)dmaAddress | CRCR_RCS);
+	WriteOpReg(XHCI_CRCR_HI, (uint32)(dmaAddress >> 32));
 	// link trb
 	fCmdRing[XHCI_MAX_COMMANDS - 1].address = dmaAddress;
 
@@ -1201,6 +1202,7 @@ XHCI::Start()
 	// The DWC3 host glue re-enables PHY suspend once the host block runs.
 	if (fDwc3 != 0)
 		usb_rk3399_dwc3_susphy_enable(fDwc3);
+
 
 	fRootHub = new(std::nothrow) XHCIRootHub(RootObject(), 1);
 	if (!fRootHub) {
@@ -3780,7 +3782,8 @@ XHCI::DoCommand(xhci_trb* trb)
 		// Now try again, this time with a 750ms timeout.
 		if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT,
 				750 * 1000) != B_OK) {
-			TRACE("Unable to obtain fCmdCompSem!\n");
+			TRACE_ERROR("command %" B_PRId32 " timed out\n",
+				TRB_3_TYPE_GET(trb->flags));
 			fCmdAddr = 0;
 			Unlock();
 			return B_TIMED_OUT;
@@ -4119,7 +4122,8 @@ XHCI::ProcessEvents()
 	fEventCcs = j;
 
 	uint64 addr = fErst->rs_addr + i * sizeof(xhci_trb);
-	WriteRunReg64(XHCI_ERDP_LO(0), XHCI_ERDP_HI(0), addr | ERDP_BUSY);
+	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)addr | ERDP_BUSY);
+	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(addr >> 32));
 }
 
 
@@ -4243,21 +4247,6 @@ XHCI::WriteOpReg(uint32 reg, uint32 value)
 }
 
 
-inline void
-XHCI::WriteOpReg64(uint32 loRegister, uint32 hiRegister, uint64 value)
-{
-	// The DWC3 write-64-hi-lo quirk: the high word has to be written before
-	// the low word or the controller latches the old value.
-	if (fWrite64HiLo) {
-		WriteOpReg(hiRegister, (uint32)(value >> 32));
-		WriteOpReg(loRegister, (uint32)value);
-	} else {
-		WriteOpReg(loRegister, (uint32)value);
-		WriteOpReg(hiRegister, (uint32)(value >> 32));
-	}
-}
-
-
 inline uint32
 XHCI::ReadOpReg(uint32 reg)
 {
@@ -4313,19 +4302,6 @@ inline void
 XHCI::WriteRunReg32(uint32 reg, uint32 value)
 {
 	*(volatile uint32 *)(fRegisters + fRuntimeRegisterOffset + reg) = value;
-}
-
-
-inline void
-XHCI::WriteRunReg64(uint32 loRegister, uint32 hiRegister, uint64 value)
-{
-	if (fWrite64HiLo) {
-		WriteRunReg32(hiRegister, (uint32)(value >> 32));
-		WriteRunReg32(loRegister, (uint32)value);
-	} else {
-		WriteRunReg32(loRegister, (uint32)value);
-		WriteRunReg32(hiRegister, (uint32)(value >> 32));
-	}
 }
 
 
