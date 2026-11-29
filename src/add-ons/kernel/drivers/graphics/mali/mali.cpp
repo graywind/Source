@@ -34,6 +34,7 @@
 
 #include <bus/FDT.h>
 #include <KernelExport.h>
+#include <OS.h>
 #include <device_manager.h>
 #include <vm/vm.h>
 
@@ -90,6 +91,30 @@
 #define GPU_L2_PWRON_L			0x1a0
 #define GPU_L2_TRANS_L			0x220
 
+// GPU address space registers.
+#define GPU_AS(n)				(0x2400 + (n) * 0x40)
+#define AS_TRANSTAB				0x00
+#define AS_MEMATTR				0x08
+#define AS_COMMAND				0x18
+#define AS_FAULTSTATUS			0x1c
+#define AS_STATUS				0x28
+#define AS_TRANSCFG				0x30
+
+#define AS_COMMAND_UPDATE		1
+#define AS_STATUS_ACTIVE		(1u << 0)
+
+// P2 test mapping: one 4 KiB page of a 64 KiB buffer at GPU VA 0x80000.
+#define MALI_BO_SIZE			(64 * 1024)
+#define MALI_MMU_TABLES		(4 * B_PAGE_SIZE)
+#define MALI_GPU_VA				0x00080000
+
+// Attribute set observed on Debian: index 0 non-cacheable 0x88, index 1
+// cacheable 0x8d, index 2 device 0x88.
+#define MALI_AS_MEMATTR			0x00888d88
+#define MALI_AS_SHAREABLE		((uint64)0x2 << 8)
+#define MALI_AS_ACCESS			((uint64)0x3 << 6)
+#define MALI_AS_XN				((uint64)0x3 << 53)
+
 // CRU registers (main CRU, not PMUCRU).
 #define CRU_CLKSEL_CON(n)		(0x100 + (n) * 4)
 #define CRU_CLKGATE_CON(n)		(0x300 + (n) * 4)
@@ -127,6 +152,17 @@ struct mali_cookie {
 	bool				poweredByUs;
 	bool				clocksEnabledByUs;
 
+	// P2: buffer object and LPAE page tables.
+	area_id				boArea;
+	phys_addr_t			boPhysical;
+	void*				bo;
+	size_t				boSize;
+	area_id				tableArea;
+	phys_addr_t			tablePhysical;
+	uint64*				tables;
+	uint64				gpuVa;
+	bool				mmuReady;
+
 	char				report[2048];
 	size_t				reportLength;
 };
@@ -161,6 +197,44 @@ wait_for(volatile uint32* regs, uint32 offset, uint32 mask, uint32 value,
 			return false;
 		snooze(100);
 	}
+}
+
+
+static inline void
+reg_write64(volatile uint32* regs, uint32 offset, uint64 value)
+{
+	reg_write(regs, offset, (uint32)value);
+	reg_write(regs, offset + 4, (uint32)(value >> 32));
+}
+
+
+static inline uint64
+reg_read64(volatile uint32* regs, uint32 offset)
+{
+	return (uint64)reg_read(regs, offset)
+		| ((uint64)reg_read(regs, offset + 4) << 32);
+}
+
+
+// The GPU is not coherent with the CPU. Mali's "non-cacheable" attribute is an
+// implementation-defined policy, so clean and invalidate the CPU's lines
+// explicitly around every GPU access to a shared buffer.
+static void
+cache_clean_invalidate(void* address, size_t size)
+{
+#if defined(__aarch64__)
+	uint64 ctr;
+	__asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+	const addr_t line = 4 << ((ctr >> 16) & 0xf);
+	const addr_t start = (addr_t)address & ~(line - 1);
+	const addr_t end = (addr_t)address + size;
+	for (addr_t p = start; p < end; p += line)
+		__asm__ __volatile__("dc civac, %0" : : "r"(p) : "memory");
+	__asm__ __volatile__("dsb sy" : : : "memory");
+#else
+	(void)address;
+	(void)size;
+#endif
 }
 
 
@@ -410,32 +484,192 @@ power_units(mali_cookie* cookie)
 }
 
 
-static void
-run_p1(mali_cookie* cookie, bool full)
+static bool
+wait_as_idle(mali_cookie* cookie, uint32 as, bigtime_t timeout)
 {
-	cookie->reportLength = 0;
+	bigtime_t deadline = system_time() + timeout;
+	while ((reg_read(cookie->gpu, GPU_AS(as) + AS_STATUS) & AS_STATUS_ACTIVE)
+			!= 0) {
+		if (system_time() >= deadline)
+			return false;
+		snooze(100);
+	}
+	return true;
+}
 
+
+// Allocate the P2 buffer object and its page-table pages once. The BO is a
+// physically contiguous kernel area; userland mapping is the next increment.
+static bool
+allocate_buffers(mali_cookie* cookie)
+{
+	if (cookie->boArea < B_OK) {
+		void* address;
+		cookie->boArea = create_area("mali bo", &address,
+			B_ANY_KERNEL_ADDRESS, MALI_BO_SIZE, B_32_BIT_CONTIGUOUS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (cookie->boArea < B_OK) {
+			say(cookie, "mmu: BO allocation failed: %s\n",
+				strerror(cookie->boArea));
+			return false;
+		}
+
+		physical_entry entry;
+		if (get_memory_map(address, MALI_BO_SIZE, &entry, 1) < B_OK) {
+			say(cookie, "mmu: cannot get the BO physical address\n");
+			return false;
+		}
+
+		cookie->bo = address;
+		cookie->boPhysical = entry.address;
+		cookie->boSize = MALI_BO_SIZE;
+		for (size_t i = 0; i < cookie->boSize; i++)
+			((uint8*)cookie->bo)[i] = (uint8)(i * 7 + 3);
+	}
+
+	if (cookie->tableArea < B_OK) {
+		void* address;
+		cookie->tableArea = create_area("mali mmu tables", &address,
+			B_ANY_KERNEL_ADDRESS, MALI_MMU_TABLES, B_32_BIT_CONTIGUOUS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (cookie->tableArea < B_OK) {
+			say(cookie, "mmu: table allocation failed: %s\n",
+				strerror(cookie->tableArea));
+			return false;
+		}
+
+		physical_entry entry;
+		if (get_memory_map(address, MALI_MMU_TABLES, &entry, 1) < B_OK) {
+			say(cookie, "mmu: cannot get the table physical address\n");
+			return false;
+		}
+
+		cookie->tables = (uint64*)address;
+		cookie->tablePhysical = entry.address;
+	}
+
+	return true;
+}
+
+
+// Build a four-level LPAE walk and map the first BO page at MALI_GPU_VA. The
+// Mali final descriptor uses the block type even at the 4 KiB level, has no
+// ARM access flag, and takes its attribute index from AS_MEMATTR.
+static bool
+setup_mmu(mali_cookie* cookie)
+{
+	if (!allocate_buffers(cookie))
+		return false;
+
+	const uint64 va = MALI_GPU_VA;
+	const uint32 i0 = (va >> 39) & 0x1ff;
+	const uint32 i1 = (va >> 30) & 0x1ff;
+	const uint32 i2 = (va >> 21) & 0x1ff;
+	const uint32 i3 = (va >> 12) & 0x1ff;
+
+	uint64* l0 = cookie->tables;
+	uint64* l1 = l0 + 512;
+	uint64* l2 = l1 + 512;
+	uint64* l3 = l2 + 512;
+
+	memset(cookie->tables, 0, MALI_MMU_TABLES);
+	l0[i0] = (cookie->tablePhysical + 512 * sizeof(uint64)) | 0x3;
+	l1[i1] = (cookie->tablePhysical + 1024 * sizeof(uint64)) | 0x3;
+	l2[i2] = (cookie->tablePhysical + 1536 * sizeof(uint64)) | 0x3;
+	l3[i3] = (cookie->boPhysical & ~(uint64)(B_PAGE_SIZE - 1))
+		| MALI_AS_XN | MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
+
+	cache_clean_invalidate(cookie->tables, MALI_MMU_TABLES);
+	cache_clean_invalidate(cookie->bo, cookie->boSize);
+
+	const uint32 as = 0;
+	const uint32 base = GPU_AS(as);
+	if (!wait_as_idle(cookie, as, 100 * 1000)) {
+		say(cookie, "mmu: AS%" B_PRIu32 " busy before the update\n", as);
+		return false;
+	}
+
+	reg_write64(cookie->gpu, base + AS_TRANSTAB, cookie->tablePhysical | 0x3);
+	reg_write64(cookie->gpu, base + AS_MEMATTR, MALI_AS_MEMATTR);
+	reg_write64(cookie->gpu, base + AS_TRANSCFG, 0);
+	reg_write(cookie->gpu, base + AS_COMMAND, AS_COMMAND_UPDATE);
+	bool updated = wait_as_idle(cookie, as, 100 * 1000);
+
+	say(cookie, "mmu: BO %" B_PRIuSIZE " bytes phys %#" B_PRIxPHYSADDR
+		" gpu %#" B_PRIx64 "\n", cookie->boSize, cookie->boPhysical, va);
+	say(cookie, "mmu: tables phys %#" B_PRIxPHYSADDR " L0[%" B_PRIu32
+		"] %#" B_PRIx64 " L1[%" B_PRIu32 "] %#" B_PRIx64 " L2[%"
+		B_PRIu32 "] %#" B_PRIx64 " L3[%" B_PRIu32 "] %#" B_PRIx64 "\n",
+		cookie->tablePhysical, i0, l0[i0], i1, l1[i1], i2, l2[i2], i3,
+		l3[i3]);
+	say(cookie, "mmu: AS%" B_PRIu32 " TRANSTAB %#" B_PRIx64 " MEMATTR %#"
+		B_PRIx64 " TRANSCFG %#" B_PRIx64 " STATUS %#08" B_PRIx32
+		" FAULTSTATUS %#08" B_PRIx32 " update %s\n", as,
+		reg_read64(cookie->gpu, base + AS_TRANSTAB),
+		reg_read64(cookie->gpu, base + AS_MEMATTR),
+		reg_read64(cookie->gpu, base + AS_TRANSCFG),
+		reg_read(cookie->gpu, base + AS_STATUS),
+		reg_read(cookie->gpu, base + AS_FAULTSTATUS),
+		updated ? "ok" : "TIMEOUT");
+
+	cookie->gpuVa = va;
+	cookie->mmuReady = updated;
+	return updated;
+}
+
+
+static bool
+bring_up(mali_cookie* cookie, bool full)
+{
 	if (!power_on(cookie)) {
-		say(cookie, "P1 stopped: GPU power domain did not come up\n");
-		return;
+		say(cookie, "stopped: GPU power domain did not come up\n");
+		return false;
 	}
 	if (!identify(cookie)) {
-		say(cookie, "P1 stopped: GPU_ID mismatch\n");
-		return;
+		say(cookie, "stopped: GPU_ID mismatch\n");
+		return false;
 	}
 	if (!full)
-		return;
+		return true;
 
 	if (!soft_reset(cookie)) {
-		say(cookie, "P1 stopped: reset failed\n");
-		return;
+		say(cookie, "stopped: reset failed\n");
+		return false;
 	}
 	// Power the units before the configuration writes; the reference applies
 	// the revision quirks after the units are up, and on this unit the config
 	// registers read back zero if written while they are down.
 	power_units(cookie);
 	configure(cookie);
-	say(cookie, "P1 done; GPU left powered and clocked\n");
+	return true;
+}
+
+
+static void
+run_p1(mali_cookie* cookie, bool full)
+{
+	cookie->reportLength = 0;
+
+	if (!bring_up(cookie, full))
+		return;
+	if (full)
+		say(cookie, "P1 done; GPU left powered and clocked\n");
+}
+
+
+static void
+run_mmu(mali_cookie* cookie)
+{
+	cookie->reportLength = 0;
+
+	if (!bring_up(cookie, true)) {
+		say(cookie, "P2 stopped: bring-up failed\n");
+		return;
+	}
+	if (setup_mmu(cookie))
+		say(cookie, "P2 done; AS0 maps one page\n");
+	else
+		say(cookie, "P2 stopped: MMU setup failed\n");
 }
 
 
@@ -545,6 +779,7 @@ init_driver(device_node* node, void** _cookie)
 		return B_NO_MEMORY;
 	memset(cookie, 0, sizeof(*cookie));
 	cookie->gpuArea = cookie->cruArea = cookie->pmuArea = -1;
+	cookie->boArea = cookie->tableArea = -1;
 	cookie->node = node;
 
 	cookie->gpuArea = map_physical_memory("mali gpu registers", gpuBase,
@@ -575,6 +810,10 @@ static void
 uninit_driver(void* _cookie)
 {
 	mali_cookie* cookie = (mali_cookie*)_cookie;
+	if (cookie->tableArea >= B_OK)
+		delete_area(cookie->tableArea);
+	if (cookie->boArea >= B_OK)
+		delete_area(cookie->boArea);
 	if (cookie->pmuArea >= B_OK)
 		delete_area(cookie->pmuArea);
 	if (cookie->cruArea >= B_OK)
@@ -660,11 +899,14 @@ execute_command(mali_cookie* cookie, char* command)
 		run_p1(cookie, false);
 	else if (strcmp(command, "p1") == 0)
 		run_p1(cookie, true);
+	else if (strcmp(command, "mmu") == 0)
+		run_mmu(cookie);
 	else if (strcmp(command, "off") == 0)
 		run_off(cookie);
 	else {
 		cookie->reportLength = 0;
-		say(cookie, "unknown command '%s'; use on, p1 or off\n", command);
+		say(cookie, "unknown command '%s'; use on, p1, mmu or off\n",
+			command);
 	}
 }
 
