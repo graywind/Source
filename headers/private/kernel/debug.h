@@ -173,6 +173,7 @@ extern void		debug_early_boot_message(const char *string);
 extern void		debug_puts(const char *s, int32 length);
 extern bool		debug_debugger_running(void);
 extern bool		debug_screen_output_enabled(void);
+extern void		debug_start_screen_debug_output(void);
 extern void		debug_stop_screen_debug_output(void);
 extern void		debug_set_page_fault_info(addr_t faultAddress, addr_t pc,
 					uint32 flags);
@@ -195,6 +196,15 @@ extern void		kputs_unfiltered(const char *string);
 extern void		kprintf_unfiltered(const char *format, ...)
 					__attribute__ ((format (__printf__, 1, 2)));
 extern void		dprintf_no_syslog(const char *format, ...)
+					__attribute__ ((format (__printf__, 1, 2)));
+
+/* Diagnostic dump capture: while active, debug_dump_printf() appends the
+   formatted lines to the caller's buffer instead of printing them; with no
+   capture active it prints exactly like dprintf(). Used by the stall
+   heartbeat to write a dump to a file as well as to the screen. */
+extern void		debug_dump_capture(char* buffer, size_t size);
+extern size_t	debug_dump_end(void);
+extern void		debug_dump_printf(const char* format, ...)
 					__attribute__ ((format (__printf__, 1, 2)));
 
 extern bool		is_debug_variable_defined(const char* variableName);

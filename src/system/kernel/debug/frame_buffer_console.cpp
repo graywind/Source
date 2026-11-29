@@ -21,6 +21,8 @@
 #include <boot/kernel_args.h>
 
 #ifndef _BOOT_MODE
+#include <arch/vm_translation_map.h>
+#include <vm/VMAddressSpace.h>
 #include <vesa_info.h>
 #include <edid.h>
 #include <safemode.h>
@@ -461,6 +463,45 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 
 	mutex_unlock(&sConsole.lock);
 
+	// DEBUG: mapping geometry vs. what the console will draw.
+	dprintf("console: base %#lx %ldx%ld depth %ld bpr %ld -> %ldx%ld\n",
+		(addr_t)baseAddress, (long)width, (long)height, (long)depth,
+		(long)bytesPerRow, (long)sConsole.columns, (long)sConsole.rows);
+
+#ifndef _BOOT_MODE
+	// DEBUG: which pages of the console's range are actually mapped? A draw
+	// into an unmapped page is the pagefault seen after the framebuffer
+	// driver's remap.
+	if (sConsole.frame_buffer != 0 && sConsole.bytes_per_row > 0
+			&& sConsole.height > 0 && VMAddressSpace::Kernel() != NULL) {
+		// (The kernel address space does not exist yet for the pre-VM
+		// update, where the console uses the direct physical map.)
+		size_t size = (size_t)sConsole.bytes_per_row * sConsole.height;
+		addr_t base = sConsole.frame_buffer;
+		addr_t end = base + size;
+		addr_t firstHole = 0;
+		addr_t lastHole = 0;
+		int32 holes = 0;
+
+		for (addr_t va = base & ~(addr_t)(B_PAGE_SIZE - 1); va < end;
+				va += B_PAGE_SIZE) {
+			// Ask the VM for the actual PTE rather than using AT: the pages
+			// are mapped read-only with the dirty bit emulated, so an AT
+			// write check reports every one of them as inaccessible.
+			phys_addr_t pa = 0;
+			if (vm_get_page_mapping(VMAddressSpace::KernelID(), va, &pa)
+					!= B_OK || pa == 0) {
+				if (holes == 0)
+					firstHole = va;
+				lastHole = va;
+				holes++;
+			}
+		}
+
+		dprintf("console: %#lx..%#lx, %" B_PRId32 " unmapped page(s), first %#lx last %#lx\n",
+			base, end, holes, firstHole, lastHole);
+	}
+#endif
 	return B_OK;
 }
 

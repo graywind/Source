@@ -2146,6 +2146,67 @@ dump_thread_list(int argc, char **argv)
 }
 
 
+//	#pragma mark - diagnostics
+
+
+static const char*
+block_type_to_text(int32 type)
+{
+	switch (type) {
+		case THREAD_BLOCK_TYPE_SEMAPHORE:
+			return "semaphore";
+		case THREAD_BLOCK_TYPE_CONDITION_VARIABLE:
+			return "condition";
+		case THREAD_BLOCK_TYPE_SIGNAL:
+			return "signal";
+		case THREAD_BLOCK_TYPE_MUTEX:
+			return "mutex";
+		case THREAD_BLOCK_TYPE_RW_LOCK:
+			return "rwlock";
+		case THREAD_BLOCK_TYPE_USER:
+			return "user";
+		case THREAD_BLOCK_TYPE_OTHER_OBJECT:
+			return "object";
+		default:
+			return "other";
+	}
+}
+
+
+/*!	Diagnostic counterpart of the debugger's "threads" command: lists every
+	thread blocked in the kernel, excluding plain snoozes, via dprintf() so the
+	lines end up in the syslog too. Called from the stall heartbeat.
+	\a kernelOnly selects the kernel team's threads instead of all others.
+*/
+void
+kernel_dump_threads(bool kernelOnly)
+{
+	int32 count = 0;
+
+	for (ThreadHashTable::Iterator it = sThreadHash.GetIterator();
+			Thread* thread = it.Next();) {
+		if (thread->state != B_THREAD_WAITING
+			|| thread->wait.type == THREAD_BLOCK_TYPE_SNOOZE)
+			continue;
+
+		bool isKernelThread = thread->team == NULL
+			|| thread->team->id == 1;
+		if (isKernelThread != kernelOnly)
+			continue;
+
+		debug_dump_printf("waiting: %-28s tid %-6" B_PRId32 " team %-5" B_PRId32
+			" %s %p\n", thread->name, thread->id,
+			thread->team != NULL ? thread->team->id : -1,
+			block_type_to_text(thread->wait.type), thread->wait.object);
+		count++;
+	}
+
+	debug_dump_printf("stall heartbeat: %" B_PRId32
+		" %s threads blocked (snoozes skipped)\n",
+		count, kernelOnly ? "kernel" : "user");
+}
+
+
 static void
 update_thread_sigmask_on_exit(Thread* thread)
 {

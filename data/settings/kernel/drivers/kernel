@@ -1,6 +1,10 @@
-debug_screen false
+debug_screen true
 	# Displays the kernel debug output on screen while booting, instead of the
-	# boot logo. Off in the build-host image.
+	# boot logo. On for the debug/pinebook tracing image.
+
+bringup_monitor true
+	# Enables the bring-up stall heartbeat and its stall-dump file writes.
+	# On for the debug/pinebook tracing image.
 
 #disable_smp true
 	# Disables multiprocessor support, which is enabled by default.
