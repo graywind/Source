@@ -30,13 +30,17 @@
 #include <new>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <bus/FDT.h>
 #include <KernelExport.h>
 #include <OS.h>
 #include <device_manager.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
+
+#include "mali_abi.h"
 
 
 #define MALI_DRIVER_MODULE_NAME	"drivers/graphics/mali/driver_v1"
@@ -218,6 +222,54 @@ struct mali_cookie {
 
 	char				report[2048];
 	size_t				reportLength;
+
+	mutex				lock;
+	bool				abiReady;
+	bool				vmUsed;
+	uint32				vmHandle;
+	uint64				vmNextVa;
+	uint32				boCount;
+};
+
+
+// v0 ABI limits. The ABI VAs live in the second half of the 2 MiB window that
+// the AS0 level-3 table covers; the bring-up test BO sits at 0x80000.
+#define MALI_MAX_BOS			32
+#define MALI_MAX_FENCES			32
+#define MALI_VM_VA_BASE			0x00100000ull
+#define MALI_VM_VA_SIZE			0x00100000ull
+#define MALI_MAX_BO_SIZE		MALI_VM_VA_SIZE
+#define MALI_MAX_VA				0x00200000ull
+
+
+struct mali_bo {
+	bool		used;
+	uint32		handle;
+	area_id		area;
+	void*		cpu;
+	phys_addr_t* pages;
+	uint32		pageCount;
+	uint64		size;
+	uint64		gpuVa;
+	uint32		flags;
+	bool		mapped;
+};
+
+
+struct mali_fence {
+	bool		used;
+	uint32		handle;
+	bool		signalled;
+	status_t	status;
+};
+
+
+struct mali_client {
+	mali_cookie*	driver;
+	mali_bo			bos[MALI_MAX_BOS];
+	mali_fence		fences[MALI_MAX_FENCES];
+	uint32			nextBoHandle;
+	uint32			nextFenceHandle;
 };
 
 
@@ -1047,6 +1099,8 @@ init_driver(device_node* node, void** _cookie)
 	cookie->gpuArea = cookie->cruArea = cookie->pmuArea = -1;
 	cookie->boArea = cookie->tableArea = -1;
 	cookie->node = node;
+	cookie->vmNextVa = MALI_VM_VA_BASE;
+	mutex_init(&cookie->lock, "mali abi");
 
 	cookie->gpuArea = map_physical_memory("mali gpu registers", gpuBase,
 		MALI_GPU_REGS_SIZE, B_ANY_KERNEL_ADDRESS,
@@ -1076,6 +1130,7 @@ static void
 uninit_driver(void* _cookie)
 {
 	mali_cookie* cookie = (mali_cookie*)_cookie;
+	mutex_destroy(&cookie->lock);
 	if (cookie->tableArea >= B_OK)
 		delete_area(cookie->tableArea);
 	if (cookie->boArea >= B_OK)
@@ -1099,7 +1154,500 @@ register_child_devices(void* _cookie)
 }
 
 
-//	#pragma mark - device module
+//	#pragma mark - ABI helpers
+
+
+static mali_bo*
+find_bo(mali_client* client, uint32 handle)
+{
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+		if (client->bos[i].used && client->bos[i].handle == handle)
+			return &client->bos[i];
+	}
+	return NULL;
+}
+
+
+static mali_fence*
+find_fence(mali_client* client, uint32 handle)
+{
+	for (uint32 i = 0; i < MALI_MAX_FENCES; i++) {
+		if (client->fences[i].used && client->fences[i].handle == handle)
+			return &client->fences[i];
+	}
+	return NULL;
+}
+
+
+static uint32
+create_fence(mali_client* client, status_t status)
+{
+	for (uint32 i = 0; i < MALI_MAX_FENCES; i++) {
+		if (client->fences[i].used)
+			continue;
+		client->fences[i].used = true;
+		client->fences[i].handle = client->nextFenceHandle++;
+		client->fences[i].signalled = true;
+		client->fences[i].status = status;
+		return client->fences[i].handle;
+	}
+	return 0;
+}
+
+
+// Bring the GPU up for the ABI the first time it is used. The bring-up test
+// BO at 0x80000 and the AS0 tables are shared with the text interface; the
+// two interfaces must not be mixed after this point.
+static bool
+ensure_abi_ready(mali_cookie* cookie)
+{
+	if (cookie->abiReady)
+		return true;
+
+	cookie->reportLength = 0;
+	if (!bring_up(cookie, true))
+		return false;
+	if (!setup_mmu(cookie))
+		return false;
+
+	cookie->abiReady = true;
+	cookie->vmUsed = false;
+	cookie->vmHandle = 1;
+	cookie->vmNextVa = MALI_VM_VA_BASE;
+	return true;
+}
+
+
+static bool
+update_as(mali_cookie* cookie)
+{
+	cache_clean_invalidate(cookie->tables, MALI_MMU_TABLES);
+	if (!wait_as_idle(cookie, 0, 100 * 1000))
+		return false;
+	reg_write(cookie->gpu, GPU_AS(0) + AS_COMMAND, AS_COMMAND_UPDATE);
+	return wait_as_idle(cookie, 0, 100 * 1000);
+}
+
+
+static void
+clear_bo_ptes(mali_cookie* cookie, mali_bo* bo)
+{
+	uint64* l3 = cookie->tables + 3 * 512;
+	uint32 index = (bo->gpuVa >> 12) & 0x1ff;
+	for (uint32 i = 0; i < bo->pageCount; i++)
+		l3[index + i] = 0;
+}
+
+
+static void
+free_bo(mali_client* client, mali_bo* bo)
+{
+	mali_cookie* cookie = client->driver;
+
+	if (bo->mapped) {
+		clear_bo_ptes(cookie, bo);
+		update_as(cookie);
+		bo->mapped = false;
+	}
+	if (bo->area >= B_OK)
+		delete_area(bo->area);
+	free(bo->pages);
+	if (cookie->boCount > 0)
+		cookie->boCount--;
+
+	memset(bo, 0, sizeof(*bo));
+	bo->area = -1;
+}
+
+
+static void
+client_cleanup(mali_client* client)
+{
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+		if (client->bos[i].used)
+			free_bo(client, &client->bos[i]);
+	}
+}
+
+
+static status_t
+abi_version(mali_cookie* cookie, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_abi_version))
+		return B_BAD_VALUE;
+
+	struct mali_abi_version version;
+	if (user_memcpy(&version, buffer, sizeof(version)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (version.major != MALI_ABI_MAJOR)
+		return B_NOT_SUPPORTED;
+
+	version.major = MALI_ABI_MAJOR;
+	version.minor = MALI_ABI_MINOR;
+	version.gpu_id = cookie->abiReady ? reg_read(cookie->gpu, GPU_ID) : 0;
+	version.caps = MALI_CAP_PAGE_BACKED | MALI_CAP_SYNC_RANGE
+		| MALI_CAP_SUBMIT;
+	version.max_bo_size = MALI_MAX_BO_SIZE;
+	version.va_base = MALI_VM_VA_BASE;
+	version.va_size = MALI_VM_VA_SIZE;
+	version.max_bo_count = MALI_MAX_BOS;
+	memset(version.reserved, 0, sizeof(version.reserved));
+
+	return user_memcpy(buffer, &version, sizeof(version));
+}
+
+
+static status_t
+abi_vm_create(mali_cookie* cookie, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_vm_create))
+		return B_BAD_VALUE;
+
+	struct mali_vm_create args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (args.flags != 0)
+		return B_BAD_VALUE;
+	if (!ensure_abi_ready(cookie))
+		return B_ERROR;
+
+	if (!cookie->vmUsed)
+		cookie->vmNextVa = MALI_VM_VA_BASE;
+	cookie->vmUsed = true;
+	memset(args.reserved, 0, sizeof(args.reserved));
+	args.handle = cookie->vmHandle;
+
+	return user_memcpy(buffer, &args, sizeof(args));
+}
+
+
+static status_t
+abi_vm_destroy(mali_cookie* cookie, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_vm_destroy))
+		return B_BAD_VALUE;
+
+	struct mali_vm_destroy args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (args.handle != cookie->vmHandle)
+		return B_BAD_VALUE;
+	if (cookie->boCount != 0)
+		return B_BUSY;
+
+	cookie->vmUsed = false;
+	memset(args.reserved, 0, sizeof(args.reserved));
+	args.handle = 0;
+
+	return user_memcpy(buffer, &args, sizeof(args));
+}
+
+
+static status_t
+abi_alloc(mali_client* client, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_bo_alloc))
+		return B_BAD_VALUE;
+
+	struct mali_bo_alloc args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	mali_cookie* cookie = client->driver;
+	if ((args.flags & ~MALI_BO_ALL_FLAGS) != 0 || args.size == 0
+			|| args.size > MALI_MAX_BO_SIZE)
+		return B_BAD_VALUE;
+	if (!ensure_abi_ready(cookie))
+		return B_ERROR;
+	if (!cookie->vmUsed || args.vm != cookie->vmHandle)
+		return B_BAD_VALUE;
+
+	const uint32 pageCount
+		= (uint32)((args.size + B_PAGE_SIZE - 1) / B_PAGE_SIZE);
+	const uint64 size = (uint64)pageCount * B_PAGE_SIZE;
+	if (pageCount == 0)
+		return B_BAD_VALUE;
+
+	mali_bo* bo = NULL;
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+		if (!client->bos[i].used) {
+			bo = &client->bos[i];
+			break;
+		}
+	}
+	if (bo == NULL)
+		return B_NO_MEMORY;
+
+	const uint64 va = (cookie->vmNextVa + B_PAGE_SIZE - 1)
+		& ~(uint64)(B_PAGE_SIZE - 1);
+	const uint32 index = (va >> 12) & 0x1ff;
+	if (va < MALI_VM_VA_BASE || va + size > MALI_VM_VA_BASE + MALI_VM_VA_SIZE
+			|| va + size > MALI_MAX_VA)
+		return B_BUFFER_OVERFLOW;
+	if (((va >> 21) & 0x1ff) != 0 || index + pageCount > 512)
+		return B_BAD_VALUE;
+
+	void* cpu = NULL;
+	area_id area = create_area("mali bo", &cpu, B_ANY_KERNEL_ADDRESS, size,
+		B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+	if (area < B_OK)
+		return area;
+
+	phys_addr_t* pages = (phys_addr_t*)malloc(
+		pageCount * sizeof(phys_addr_t));
+	physical_entry* entries = (physical_entry*)malloc(
+		pageCount * sizeof(physical_entry));
+	if (pages == NULL || entries == NULL) {
+		free(pages);
+		free(entries);
+		delete_area(area);
+		return B_NO_MEMORY;
+	}
+
+	uint32 entryCount = pageCount;
+	status_t mapStatus = get_memory_map_etc(B_CURRENT_TEAM, cpu, size, entries,
+		&entryCount);
+	if (mapStatus != B_OK) {
+		free(pages);
+		free(entries);
+		delete_area(area);
+		return mapStatus;
+	}
+	uint32 filled = 0;
+	for (uint32 i = 0; i < entryCount && filled < pageCount; i++) {
+		const uint64 runPages = (entries[i].size + B_PAGE_SIZE - 1)
+			/ B_PAGE_SIZE;
+		for (uint64 j = 0; j < runPages && filled < pageCount; j++)
+			pages[filled++] = entries[i].address + j * B_PAGE_SIZE;
+	}
+	free(entries);
+	if (filled != pageCount) {
+		free(pages);
+		delete_area(area);
+		return B_ERROR;
+	}
+
+	for (uint32 i = 0; i < pageCount; i++) {
+		if (pages[i] >= (1ull << 40)) {
+			free(pages);
+			delete_area(area);
+			return B_BAD_VALUE;
+		}
+	}
+
+	uint64* l3 = cookie->tables + 3 * 512;
+	for (uint32 i = 0; i < pageCount; i++) {
+		l3[index + i] = (pages[i] & ~(uint64)(B_PAGE_SIZE - 1))
+			| MALI_AS_XN | MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
+	}
+	if (!update_as(cookie)) {
+		for (uint32 i = 0; i < pageCount; i++)
+			l3[index + i] = 0;
+		update_as(cookie);
+		free(pages);
+		delete_area(area);
+		return B_ERROR;
+	}
+
+	void* mapAddress = NULL;
+	area_id mapArea = vm_clone_area(B_CURRENT_TEAM, "mali bo map",
+		&mapAddress, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, 0, area,
+		true);
+	if (mapArea < B_OK) {
+		for (uint32 i = 0; i < pageCount; i++)
+			l3[index + i] = 0;
+		update_as(cookie);
+		free(pages);
+		delete_area(area);
+		return mapArea;
+	}
+
+	bo->used = true;
+	bo->handle = client->nextBoHandle++;
+	bo->area = area;
+	bo->cpu = cpu;
+	bo->pages = pages;
+	bo->pageCount = pageCount;
+	bo->size = size;
+	bo->gpuVa = va;
+	bo->flags = args.flags;
+	bo->mapped = true;
+	cookie->vmNextVa = va + size;
+	cookie->boCount++;
+
+	args.handle = bo->handle;
+	args.gpu_va = va;
+	args.map_address = (uint64)(addr_t)mapAddress;
+	args.map_size = size;
+	args.map_area = mapArea;
+	args.reserved0 = 0;
+	memset(args.reserved, 0, sizeof(args.reserved));
+
+	return user_memcpy(buffer, &args, sizeof(args));
+}
+
+
+static status_t
+abi_free(mali_client* client, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_bo_free))
+		return B_BAD_VALUE;
+
+	struct mali_bo_free args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	mali_bo* bo = find_bo(client, args.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+
+	free_bo(client, bo);
+	return B_OK;
+}
+
+
+static status_t
+abi_sync(mali_client* client, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_bo_sync))
+		return B_BAD_VALUE;
+
+	struct mali_bo_sync args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+	if ((args.flags & ~MALI_SYNC_ALL_FLAGS) != 0)
+		return B_BAD_VALUE;
+
+	mali_bo* bo = find_bo(client, args.handle);
+	if (bo == NULL || !bo->mapped)
+		return B_BAD_VALUE;
+	if (args.offset > bo->size)
+		return B_BAD_VALUE;
+
+	uint64 size = args.size;
+	if (size == 0)
+		size = bo->size - args.offset;
+	if (size > bo->size - args.offset)
+		return B_BAD_VALUE;
+	if (size == 0)
+		return B_OK;
+
+	cache_clean_invalidate((uint8*)bo->cpu + args.offset, (size_t)size);
+	return B_OK;
+}
+
+
+static status_t
+abi_submit(mali_client* client, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_submit))
+		return B_BAD_VALUE;
+
+	struct mali_submit args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	mali_cookie* cookie = client->driver;
+	if (args.flags != 0)
+		return B_BAD_VALUE;
+	if (!ensure_abi_ready(cookie))
+		return B_ERROR;
+	if (!cookie->vmUsed || args.vm != cookie->vmHandle)
+		return B_BAD_VALUE;
+	if ((args.chain_va & 63) != 0)
+		return B_BAD_VALUE;
+
+	mali_bo* chainBo = NULL;
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+		mali_bo* bo = &client->bos[i];
+		if (bo->used && bo->mapped && args.chain_va >= bo->gpuVa
+				&& args.chain_va < bo->gpuVa + bo->size) {
+			chainBo = bo;
+			break;
+		}
+	}
+	if (chainBo == NULL)
+		return B_BAD_VALUE;
+
+	uint64 timeout = args.timeout_ns != 0 ? args.timeout_ns : 1000000000ull;
+	if (timeout > 5000000000ull)
+		timeout = 5000000000ull;
+	const bigtime_t deadline = system_time() + timeout / 1000;
+
+	const uint32 slot = 0;
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_AFFINITY, 0xf);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_AFFINITY_NEXT, 0xf);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_CONFIG, JS_CONFIG_VALUE);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_CONFIG_NEXT, JS_CONFIG_VALUE);
+	reg_write64(cookie->gpu, GPU_JS(slot) + JS_HEAD_NEXT, args.chain_va);
+	reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND_NEXT,
+		JS_COMMAND_START);
+
+	bool done = false;
+	bool error = false;
+	for (;;) {
+		const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
+		if ((raw & (1u << (16 + slot))) != 0) {
+			error = true;
+			break;
+		}
+		if ((raw & (1u << slot)) != 0) {
+			done = true;
+			break;
+		}
+		if (system_time() >= deadline)
+			break;
+		snooze(100);
+	}
+
+	const uint32 status = reg_read(cookie->gpu, GPU_JS(slot) + JS_STATUS);
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
+	if (!done && !error) {
+		reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND,
+			JS_COMMAND_HARD_STOP);
+		snooze(1000);
+	}
+
+	const status_t result = done ? B_OK : (error ? B_IO_ERROR : B_TIMED_OUT);
+	args.fence = create_fence(client, result);
+	args.status = status;
+	memset(args.reserved, 0, sizeof(args.reserved));
+
+	user_memcpy(buffer, &args, sizeof(args));
+	return result;
+}
+
+
+static status_t
+abi_fence_wait(mali_client* client, void* buffer, size_t length)
+{
+	if (length != sizeof(struct mali_fence_wait))
+		return B_BAD_VALUE;
+
+	struct mali_fence_wait args;
+	if (user_memcpy(&args, buffer, sizeof(args)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (args.flags != 0)
+		return B_BAD_VALUE;
+
+	mali_fence* fence = find_fence(client, args.fence);
+	if (fence == NULL)
+		return B_BAD_VALUE;
+
+	if (!fence->signalled) {
+		const bigtime_t deadline = system_time() + args.timeout_ns / 1000;
+		while (!fence->signalled) {
+			if (system_time() >= deadline)
+				return B_TIMED_OUT;
+			snooze(100);
+		}
+	}
+
+	memset(fence, 0, sizeof(*fence));
+	return B_OK;
+}
 
 
 static status_t
@@ -1117,9 +1665,19 @@ uninit_device(void* _cookie)
 
 
 static status_t
-open_device(void* driverCookie, const char* path, int openMode, void** _cookie)
+open_device(void* deviceCookie, const char* path, int openMode, void** _cookie)
 {
-	*_cookie = driverCookie;
+	mali_client* client = new(std::nothrow) mali_client;
+	if (client == NULL)
+		return B_NO_MEMORY;
+	memset(client, 0, sizeof(*client));
+	client->driver = (mali_cookie*)deviceCookie;
+	client->nextBoHandle = 1;
+	client->nextFenceHandle = 1;
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++)
+		client->bos[i].area = -1;
+
+	*_cookie = client;
 	return B_OK;
 }
 
@@ -1134,6 +1692,14 @@ close_device(void* _cookie)
 static status_t
 free_device(void* _cookie)
 {
+	mali_client* client = (mali_client*)_cookie;
+	mali_cookie* cookie = client->driver;
+
+	mutex_lock(&cookie->lock);
+	client_cleanup(client);
+	mutex_unlock(&cookie->lock);
+
+	delete client;
 	return B_OK;
 }
 
@@ -1141,11 +1707,14 @@ free_device(void* _cookie)
 static status_t
 read_device(void* _cookie, off_t position, void* buffer, size_t* _length)
 {
-	mali_cookie* cookie = (mali_cookie*)_cookie;
+	mali_client* client = (mali_client*)_cookie;
+	mali_cookie* cookie = client->driver;
 
+	mutex_lock(&cookie->lock);
 	size_t length = *_length;
 	if (position < 0 || (size_t)position >= cookie->reportLength) {
 		*_length = 0;
+		mutex_unlock(&cookie->lock);
 		return B_OK;
 	}
 
@@ -1154,6 +1723,7 @@ read_device(void* _cookie, off_t position, void* buffer, size_t* _length)
 		length = available;
 	memcpy(buffer, cookie->report + position, length);
 	*_length = length;
+	mutex_unlock(&cookie->lock);
 	return B_OK;
 }
 
@@ -1185,9 +1755,12 @@ static status_t
 write_device(void* _cookie, off_t position, const void* buffer,
 	size_t* _length)
 {
-	mali_cookie* cookie = (mali_cookie*)_cookie;
+	mali_client* client = (mali_client*)_cookie;
+	mali_cookie* cookie = client->driver;
 	size_t length = *_length;
 	*_length = length;
+
+	mutex_lock(&cookie->lock);
 
 	const char* text = (const char*)buffer;
 	char command[32];
@@ -1213,6 +1786,7 @@ write_device(void* _cookie, off_t position, const void* buffer,
 		execute_command(cookie, command);
 	}
 
+	mutex_unlock(&cookie->lock);
 	return B_OK;
 }
 
@@ -1220,7 +1794,42 @@ write_device(void* _cookie, off_t position, const void* buffer,
 static status_t
 control_device(void* _cookie, uint32 op, void* buffer, size_t length)
 {
-	return B_BAD_VALUE;
+	mali_client* client = (mali_client*)_cookie;
+	mali_cookie* cookie = client->driver;
+
+	status_t status;
+	mutex_lock(&cookie->lock);
+	switch (op) {
+		case MALI_IOCTL_VERSION:
+			status = abi_version(cookie, buffer, length);
+			break;
+		case MALI_IOCTL_VM_CREATE:
+			status = abi_vm_create(cookie, buffer, length);
+			break;
+		case MALI_IOCTL_VM_DESTROY:
+			status = abi_vm_destroy(cookie, buffer, length);
+			break;
+		case MALI_IOCTL_ALLOC:
+			status = abi_alloc(client, buffer, length);
+			break;
+		case MALI_IOCTL_FREE:
+			status = abi_free(client, buffer, length);
+			break;
+		case MALI_IOCTL_SYNC:
+			status = abi_sync(client, buffer, length);
+			break;
+		case MALI_IOCTL_SUBMIT:
+			status = abi_submit(client, buffer, length);
+			break;
+		case MALI_IOCTL_FENCE_WAIT:
+			status = abi_fence_wait(client, buffer, length);
+			break;
+		default:
+			status = B_BAD_VALUE;
+			break;
+	}
+	mutex_unlock(&cookie->lock);
+	return status;
 }
 
 
