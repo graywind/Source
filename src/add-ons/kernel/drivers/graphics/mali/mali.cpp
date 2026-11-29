@@ -252,6 +252,7 @@ struct mali_bo {
 	bool		used;
 	uint32		handle;
 	area_id		area;
+	area_id		mapArea;
 	void*		cpu;
 	phys_addr_t* pages;
 	uint32		pageCount;
@@ -1282,6 +1283,10 @@ free_bo(mali_client* client, mali_bo* bo)
 		update_as(cookie);
 		bo->mapped = false;
 	}
+	// The clone lives in the caller's team; FREE runs in that team, so the
+	// driver releases it here. Mesa must not munmap it itself.
+	if (bo->mapArea >= B_OK)
+		delete_area(bo->mapArea);
 	if (bo->area >= B_OK)
 		delete_area(bo->area);
 	free(bo->pages);
@@ -1290,6 +1295,7 @@ free_bo(mali_client* client, mali_bo* bo)
 
 	memset(bo, 0, sizeof(*bo));
 	bo->area = -1;
+	bo->mapArea = -1;
 }
 
 
@@ -1492,20 +1498,24 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 	}
 
 	void* mapAddress = NULL;
-	area_id mapArea = vm_clone_area(B_CURRENT_TEAM, "mali bo map",
-		&mapAddress, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, 0, area,
-		true);
-	if (mapArea < B_OK) {
-		clear_pte_range(cookie, va, pageCount);
-		update_as(cookie);
-		free(pages);
-		delete_area(area);
-		return mapArea;
+	area_id mapArea = -1;
+	if ((args.flags & MALI_BO_NO_CPU_MAP) == 0) {
+		mapArea = vm_clone_area(B_CURRENT_TEAM, "mali bo map",
+			&mapAddress, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, 0,
+			area, true);
+		if (mapArea < B_OK) {
+			clear_pte_range(cookie, va, pageCount);
+			update_as(cookie);
+			free(pages);
+			delete_area(area);
+			return mapArea;
+		}
 	}
 
 	bo->used = true;
 	bo->handle = client->nextBoHandle++;
 	bo->area = area;
+	bo->mapArea = mapArea;
 	bo->cpu = cpu;
 	bo->pages = pages;
 	bo->pageCount = pageCount;
@@ -1519,7 +1529,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 	args.handle = bo->handle;
 	args.gpu_va = va;
 	args.map_address = (uint64)(addr_t)mapAddress;
-	args.map_size = size;
+	args.map_size = mapArea >= B_OK ? size : 0;
 	args.map_area = mapArea;
 	args.reserved0 = 0;
 	memset(args.reserved, 0, sizeof(args.reserved));

@@ -16,7 +16,7 @@
 
 
 #define MALI_ABI_MAJOR		0
-#define MALI_ABI_MINOR		2
+#define MALI_ABI_MINOR		4
 
 #define MALI_ABI_MAGIC		0x4d414c49u		/* 'MALI' */
 
@@ -38,9 +38,13 @@ enum {
 #define MALI_BO_GPU_WRITE	(1u << 3)
 #define MALI_BO_CACHED		(1u << 4)
 #define MALI_BO_EXEC		(1u << 5)	/* GPU may execute code from it */
+/* The caller's clone mapping is owned by the driver: FREE deletes it.
+ * MALI_BO_NO_CPU_MAP skips creating it at all (GPU-only buffers). */
+#define MALI_BO_NO_CPU_MAP	(1u << 6)	/* do not clone into the caller */
 #define MALI_BO_ALL_FLAGS	(MALI_BO_CPU_READ | MALI_BO_CPU_WRITE \
 								| MALI_BO_GPU_READ | MALI_BO_GPU_WRITE \
-								| MALI_BO_CACHED | MALI_BO_EXEC)
+								| MALI_BO_CACHED | MALI_BO_EXEC \
+								| MALI_BO_NO_CPU_MAP)
 
 /* Device capabilities. */
 #define MALI_CAP_PAGE_BACKED	(1u << 0)
