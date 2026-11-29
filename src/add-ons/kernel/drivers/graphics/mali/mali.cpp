@@ -120,7 +120,11 @@
 
 // P2 test mapping: one 4 KiB page of a 64 KiB buffer at GPU VA 0x80000.
 #define MALI_BO_SIZE			(64 * 1024)
-#define MALI_MMU_TABLES		(4 * B_PAGE_SIZE)
+// L0, L1, L2 plus one L3 table per 2 MiB region: the bring-up region and the
+// 128 regions of the 256 MiB ABI window.
+#define MALI_MMU_L3_COUNT			128
+#define MALI_MMU_TABLES			((3 + 1 + MALI_MMU_L3_COUNT) \
+									* 512 * sizeof(uint64))
 #define MALI_GPU_VA				0x00080000
 
 // P3: one write-value job in the same page as its target word.
@@ -135,6 +139,7 @@
 #define GPU_JOB_INT_JS_STATE	0x1010
 
 #define GPU_JS(n)				(0x1800 + (n) * 0x80)
+#define JS_HEAD					0x00
 #define JS_AFFINITY				0x10
 #define JS_CONFIG				0x18
 #define JS_COMMAND				0x20
@@ -232,14 +237,15 @@ struct mali_cookie {
 };
 
 
-// v0 ABI limits. The ABI VAs live in the second half of the 2 MiB window that
-// the AS0 level-3 table covers; the bring-up test BO sits at 0x80000.
+// v0 ABI limits. The ABI VAs live in a 256 MiB window aligned to the 2 MiB
+// boundary above the bring-up region, so each 2 MiB range has its own L3
+// table. mesa's tiler heap is 128 MiB, which sets the floor.
 #define MALI_MAX_BOS			32
 #define MALI_MAX_FENCES			32
-#define MALI_VM_VA_BASE			0x00100000ull
-#define MALI_VM_VA_SIZE			0x00100000ull
+#define MALI_VM_VA_BASE			0x00200000ull
+#define MALI_VM_VA_SIZE			0x10000000ull
 #define MALI_MAX_BO_SIZE		MALI_VM_VA_SIZE
-#define MALI_MAX_VA				0x00200000ull
+#define MALI_MAX_VA				(MALI_VM_VA_BASE + MALI_VM_VA_SIZE)
 
 
 struct mali_bo {
@@ -657,6 +663,19 @@ allocate_buffers(mali_cookie* cookie)
 }
 
 
+// Return the L3 table that covers a GPU VA in the AS0 page tables. Table 3
+// covers the bring-up region (L2 index 0); the ABI window uses one table per
+// 2 MiB region after it.
+static uint64*
+l3_for_va(mali_cookie* cookie, uint64 va)
+{
+	const uint32 i2 = (va >> 21) & 0x1ff;
+	if (i2 > MALI_MMU_L3_COUNT)
+		return NULL;
+	return cookie->tables + (3 + i2) * 512;
+}
+
+
 // Build a four-level LPAE walk and map the first BO page at MALI_GPU_VA. The
 // Mali final descriptor uses the block type even at the 4 KiB level, has no
 // ARM access flag, and takes its attribute index from AS_MEMATTR.
@@ -669,18 +688,23 @@ setup_mmu(mali_cookie* cookie)
 	const uint64 va = MALI_GPU_VA;
 	const uint32 i0 = (va >> 39) & 0x1ff;
 	const uint32 i1 = (va >> 30) & 0x1ff;
-	const uint32 i2 = (va >> 21) & 0x1ff;
 	const uint32 i3 = (va >> 12) & 0x1ff;
 
 	uint64* l0 = cookie->tables;
 	uint64* l1 = l0 + 512;
 	uint64* l2 = l1 + 512;
-	uint64* l3 = l2 + 512;
 
 	memset(cookie->tables, 0, MALI_MMU_TABLES);
 	l0[i0] = (cookie->tablePhysical + 512 * sizeof(uint64)) | 0x3;
 	l1[i1] = (cookie->tablePhysical + 1024 * sizeof(uint64)) | 0x3;
-	l2[i2] = (cookie->tablePhysical + 1536 * sizeof(uint64)) | 0x3;
+
+	// One L3 table for the bring-up region and one per ABI 2 MiB region.
+	for (uint32 i2 = 0; i2 <= MALI_MMU_L3_COUNT; i2++) {
+		l2[i2] = (cookie->tablePhysical
+			+ (uint64)(3 + i2) * 512 * sizeof(uint64)) | 0x3;
+	}
+
+	uint64* l3 = l3_for_va(cookie, va);
 	l3[i3] = (cookie->boPhysical & ~(uint64)(B_PAGE_SIZE - 1))
 		| MALI_AS_XN | MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
 
@@ -705,8 +729,8 @@ setup_mmu(mali_cookie* cookie)
 	say(cookie, "mmu: tables phys %#" B_PRIxPHYSADDR " L0[%" B_PRIu32
 		"] %#" B_PRIx64 " L1[%" B_PRIu32 "] %#" B_PRIx64 " L2[%"
 		B_PRIu32 "] %#" B_PRIx64 " L3[%" B_PRIu32 "] %#" B_PRIx64 "\n",
-		cookie->tablePhysical, i0, l0[i0], i1, l1[i1], i2, l2[i2], i3,
-		l3[i3]);
+		cookie->tablePhysical, i0, l0[i0], i1, l1[i1],
+		(uint32)((va >> 21) & 0x1ff), l2[(va >> 21) & 0x1ff], i3, l3[i3]);
 	say(cookie, "mmu: AS%" B_PRIu32 " TRANSTAB %#" B_PRIx64 " MEMATTR %#"
 		B_PRIx64 " TRANSCFG %#" B_PRIx64 " STATUS %#08" B_PRIx32
 		" FAULTSTATUS %#08" B_PRIx32 " update %s\n", as,
@@ -1230,12 +1254,21 @@ update_as(mali_cookie* cookie)
 
 
 static void
+clear_pte_range(mali_cookie* cookie, uint64 va, uint32 pageCount)
+{
+	for (uint32 i = 0; i < pageCount; i++) {
+		const uint64 pageVa = va + (uint64)i * B_PAGE_SIZE;
+		uint64* l3 = l3_for_va(cookie, pageVa);
+		if (l3 != NULL)
+			l3[(pageVa >> 12) & 0x1ff] = 0;
+	}
+}
+
+
+static void
 clear_bo_ptes(mali_cookie* cookie, mali_bo* bo)
 {
-	uint64* l3 = cookie->tables + 3 * 512;
-	uint32 index = (bo->gpuVa >> 12) & 0x1ff;
-	for (uint32 i = 0; i < bo->pageCount; i++)
-		l3[index + i] = 0;
+	clear_pte_range(cookie, bo->gpuVa, bo->pageCount);
 }
 
 
@@ -1380,11 +1413,11 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 
 	const uint64 va = (cookie->vmNextVa + B_PAGE_SIZE - 1)
 		& ~(uint64)(B_PAGE_SIZE - 1);
-	const uint32 index = (va >> 12) & 0x1ff;
 	if (va < MALI_VM_VA_BASE || va + size > MALI_VM_VA_BASE + MALI_VM_VA_SIZE
 			|| va + size > MALI_MAX_VA)
 		return B_BUFFER_OVERFLOW;
-	if (((va >> 21) & 0x1ff) != 0 || index + pageCount > 512)
+	if (((va >> 21) & 0x1ff) == 0
+			|| (((va + size - 1) >> 21) & 0x1ff) > MALI_MMU_L3_COUNT)
 		return B_BAD_VALUE;
 
 	void* cpu = NULL;
@@ -1436,14 +1469,22 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		}
 	}
 
-	uint64* l3 = cookie->tables + 3 * 512;
 	for (uint32 i = 0; i < pageCount; i++) {
-		l3[index + i] = (pages[i] & ~(uint64)(B_PAGE_SIZE - 1))
-			| MALI_AS_XN | MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
+		const uint64 pageVa = va + (uint64)i * B_PAGE_SIZE;
+		uint64* l3 = l3_for_va(cookie, pageVa);
+		if (l3 == NULL) {
+			free(pages);
+			delete_area(area);
+			return B_BAD_VALUE;
+		}
+		uint64 attributes = MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
+		if ((args.flags & MALI_BO_EXEC) == 0)
+			attributes |= MALI_AS_XN;
+		l3[(pageVa >> 12) & 0x1ff]
+			= (pages[i] & ~(uint64)(B_PAGE_SIZE - 1)) | attributes;
 	}
 	if (!update_as(cookie)) {
-		for (uint32 i = 0; i < pageCount; i++)
-			l3[index + i] = 0;
+		clear_pte_range(cookie, va, pageCount);
 		update_as(cookie);
 		free(pages);
 		delete_area(area);
@@ -1455,8 +1496,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		&mapAddress, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, 0, area,
 		true);
 	if (mapArea < B_OK) {
-		for (uint32 i = 0; i < pageCount; i++)
-			l3[index + i] = 0;
+		clear_pte_range(cookie, va, pageCount);
 		update_as(cookie);
 		free(pages);
 		delete_area(area);
@@ -1608,6 +1648,37 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 		reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND,
 			JS_COMMAND_HARD_STOP);
 		snooze(1000);
+	}
+
+	if (!done) {
+		// A job fault is a bring-up blocker; capture enough state to tell a
+		// descriptor problem from an MMU one without another boot.
+		const uint32 jobInt = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
+		const uint32 jsState = reg_read(cookie->gpu, GPU_JOB_INT_JS_STATE);
+		const uint32 mmuInt = reg_read(cookie->gpu, GPU_MMU_INT_RAWSTAT);
+		const uint32 asFault = reg_read(cookie->gpu,
+			GPU_AS(0) + AS_FAULTSTATUS);
+		const uint64 asAddress = reg_read64(cookie->gpu,
+			GPU_AS(0) + AS_FAULTADDRESS);
+		const uint64 head = reg_read64(cookie->gpu, GPU_JS(slot) + JS_HEAD);
+
+		uint32 words[8];
+		memset(words, 0, sizeof(words));
+		const uint8* chainCpu = (const uint8*)chainBo->cpu
+			+ (args.chain_va - chainBo->gpuVa);
+		cache_clean_invalidate((void*)chainCpu, sizeof(words));
+		memcpy(words, chainCpu, sizeof(words));
+
+		dprintf("mali: submit chain %#" B_PRIx64 " failed: JS_STATUS %#08"
+			B_PRIx32 " JS_STATE %#08" B_PRIx32 " JOB_INT %#08" B_PRIx32
+			" MMU_INT %#08" B_PRIx32 " AS_FAULT %#08" B_PRIx32
+			" AS_ADDR %#" B_PRIx64 " HEAD %#" B_PRIx64 "\n",
+			args.chain_va, status, jsState, jobInt, mmuInt, asFault,
+			asAddress, head);
+		dprintf("mali: chain words %#08" B_PRIx32 " %#08" B_PRIx32 " %#08"
+			B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32
+			" %#08" B_PRIx32 " %#08" B_PRIx32 "\n", words[0], words[1],
+			words[2], words[3], words[4], words[5], words[6], words[7]);
 	}
 
 	const status_t result = done ? B_OK : (error ? B_IO_ERROR : B_TIMED_OUT);
