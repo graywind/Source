@@ -113,7 +113,9 @@ public:
 	static	status_t			AddTo(Stack *stack);
 
 								XHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stack *stack,
-									device_node* node, bool trbPrefetchQuirk);
+									device_node* node, bool trbPrefetchQuirk,
+									bool write64HiLoQuirk, bool brokenPortPedQuirk,
+									phys_addr_t dwc3);
 								~XHCI();
 
 	virtual	const char *		TypeName() const { return "xhci"; }
@@ -239,6 +241,7 @@ private:
 
 			// Operational register functions
 	inline	void				WriteOpReg(uint32 reg, uint32 value);
+	inline	void				WriteOpReg64(uint32 loRegister, uint32 hiRegister, uint64 value);
 	inline	uint32				ReadOpReg(uint32 reg);
 	inline	status_t			WaitOpBits(uint32 reg, uint32 mask, uint32 expected);
 
@@ -249,6 +252,7 @@ private:
 			// Runtime register functions
 	inline	uint32				ReadRunReg32(uint32 reg);
 	inline	void				WriteRunReg32(uint32 reg, uint32 value);
+	inline	void				WriteRunReg64(uint32 loRegister, uint32 hiRegister, uint64 value);
 
 			// Doorbell register functions
 	inline	uint32				ReadDoorReg32(uint32 reg);
@@ -281,6 +285,9 @@ private:
 			bool				fBayTrail;
 			uint32				fTrbPad;
 			uint32				fRingStride;
+			bool				fWrite64HiLo;
+			bool				fBrokenPortPed;
+			phys_addr_t			fDwc3;
 
 			area_id				fErstArea;
 			xhci_erst_element *	fErst;
