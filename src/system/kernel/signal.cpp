@@ -66,7 +66,8 @@
 	| SIGNAL_TO_MASK(SIGNAL_DEBUG_THREAD) \
 	| SIGNAL_TO_MASK(SIGILL)	\
 	| SIGNAL_TO_MASK(SIGFPE)	\
-	| SIGNAL_TO_MASK(SIGSEGV))
+	| SIGNAL_TO_MASK(SIGSEGV)	\
+	| SIGNAL_TO_MASK(SIGTRAP))
 
 
 static const struct {
@@ -1202,6 +1203,25 @@ handle_signals(Thread* thread)
 						continue;
 					}
 
+					if (!killTeam && thread == team->main_thread) {
+						// A real SIGKILLTHR sent to the main thread while an
+						// exec is handed over to it, e.g. by
+						// kill_thread(main), collapses with the hand-over's
+						// one, and the exec runs instead. We accept that
+						// outcome of the race: the exec ends the old image's
+						// main thread as well.
+						teamLocker.Lock();
+						bool execHandedOver = team->exec_args != NULL
+							&& !team->exit.initialized;
+						teamLocker.Unlock();
+
+						if (execHandedOver) {
+							signalHandledCaller.Done();
+							team_exec_handed_over();
+								// won't return
+						}
+					}
+
 					if (killTeam || thread == team->main_thread) {
 						// The signal is terminal for the team or the thread is
 						// the main thread. In either case the team is going
@@ -1612,7 +1632,7 @@ send_signal_to_thread_forced(Thread* thread, const Signal& signal)
 	if (error != B_OK)
 		return error;
 
-	InterruptsReadSpinLocker teamLocker(thread->team_lock);
+	InterruptsWriteSpinLocker teamLocker(thread->team_lock);
 	struct sigaction& teamHandler = thread->team->SignalActionFor(signal.Number());
 	sigset_t mask = SIGNAL_TO_MASK(signal.Number());
 	if (teamHandler.sa_handler == SIG_IGN || (thread->sig_block_mask & mask) != 0) {
