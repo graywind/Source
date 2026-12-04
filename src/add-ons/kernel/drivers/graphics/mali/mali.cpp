@@ -121,8 +121,8 @@
 // P2 test mapping: one 4 KiB page of a 64 KiB buffer at GPU VA 0x80000.
 #define MALI_BO_SIZE			(64 * 1024)
 // L0, L1, L2 plus one L3 table per 2 MiB region: the bring-up region and the
-// 128 regions of the 256 MiB ABI window.
-#define MALI_MMU_L3_COUNT			128
+// 256 regions of the 512 MiB ABI window.
+#define MALI_MMU_L3_COUNT			256
 #define MALI_MMU_TABLES			((3 + 1 + MALI_MMU_L3_COUNT) \
 									* 512 * sizeof(uint64))
 #define MALI_GPU_VA				0x00080000
@@ -237,13 +237,16 @@ struct mali_cookie {
 };
 
 
-// v0 ABI limits. The ABI VAs live in a 256 MiB window aligned to the 2 MiB
-// boundary above the bring-up region, so each 2 MiB range has its own L3
-// table. mesa's tiler heap is 128 MiB, which sets the floor.
-#define MALI_MAX_BOS			32
+// v0 ABI limits (minor 0.5). The ABI VAs live in a 512 MiB window aligned to
+// the 2 MiB boundary above the bring-up region, so each 2 MiB range has its
+// own L3 table. mesa's tiler heap is 128 MiB and its BO cache keeps one BO
+// per distinct size, which sets the floor: window resizes need more than the
+// original 32 slots and 256 MiB. Both values are exposed through VERSION; do
+// not grow them again without an ABI minor bump.
+#define MALI_MAX_BOS			128
 #define MALI_MAX_FENCES			32
 #define MALI_VM_VA_BASE			0x00200000ull
-#define MALI_VM_VA_SIZE			0x10000000ull
+#define MALI_VM_VA_SIZE			0x20000000ull
 #define MALI_MAX_BO_SIZE		MALI_VM_VA_SIZE
 #define MALI_MAX_VA				(MALI_VM_VA_BASE + MALI_VM_VA_SIZE)
 

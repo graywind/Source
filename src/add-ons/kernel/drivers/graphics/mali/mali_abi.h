@@ -16,7 +16,7 @@
 
 
 #define MALI_ABI_MAJOR		0
-#define MALI_ABI_MINOR		4
+#define MALI_ABI_MINOR		5
 
 #define MALI_ABI_MAGIC		0x4d414c49u		/* 'MALI' */
 
