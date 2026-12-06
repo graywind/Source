@@ -203,6 +203,11 @@ struct mali_job_header {
 #define MALI_TIMEOUT			10000	// microseconds, matches the reference
 #define MALI_RESET_TIMEOUT		100000
 
+// Freed VA ranges are coalesced in this table. One entry per BO slot is enough
+// for the worst-case fragmentation; if it ever fills, the range is dropped and
+// the bump allocator continues (a VA leak, but only under heavy fragmentation).
+#define MALI_VA_FREE_RANGES		128
+
 
 struct mali_cookie {
 	volatile uint32*	gpu;
@@ -241,6 +246,13 @@ struct mali_cookie {
 	bool				vmUsed;
 	uint32				vmHandle;
 	uint64				vmNextVa;
+	struct {
+		uint64	start;
+		uint64	size;
+	}					vaFree[MALI_VA_FREE_RANGES];
+	uint32				vaFreeCount;
+	bool				vaExhausted;
+	bool				boExhausted;
 	uint32				boCount;
 };
 
@@ -257,6 +269,88 @@ struct mali_cookie {
 #define MALI_VM_VA_SIZE			0x20000000ull
 #define MALI_MAX_BO_SIZE		MALI_VM_VA_SIZE
 #define MALI_MAX_VA				(MALI_VM_VA_BASE + MALI_VM_VA_SIZE)
+
+
+// The bump allocator alone never reuses the window; draw workloads (a polygon
+// list and descriptor pools per batch) exhaust it within a resize run. Take the
+// first fitting reclaimed range, otherwise bump.
+static uint64
+alloc_va(mali_cookie* cookie, uint64 size)
+{
+	for (uint32 i = 0; i < cookie->vaFreeCount; i++) {
+		if (cookie->vaFree[i].size < size)
+			continue;
+
+		const uint64 va = cookie->vaFree[i].start;
+		cookie->vaFree[i].start += size;
+		cookie->vaFree[i].size -= size;
+		if (cookie->vaFree[i].size == 0) {
+			for (uint32 j = i; j + 1 < cookie->vaFreeCount; j++)
+				cookie->vaFree[j] = cookie->vaFree[j + 1];
+			cookie->vaFreeCount--;
+		}
+		cookie->vaExhausted = false;
+		return va;
+	}
+
+	const uint64 va = (cookie->vmNextVa + B_PAGE_SIZE - 1)
+		& ~(uint64)(B_PAGE_SIZE - 1);
+	if (va < MALI_VM_VA_BASE || va + size > MALI_VM_VA_BASE + MALI_VM_VA_SIZE
+			|| va + size > MALI_MAX_VA) {
+		if (!cookie->vaExhausted) {
+			dprintf("mali: VA window exhausted at %#" B_PRIx64
+				" (request %" B_PRIu64 ")\n", cookie->vmNextVa, size);
+			cookie->vaExhausted = true;
+		}
+		return 0;
+	}
+	cookie->vmNextVa = va + size;
+	cookie->vaExhausted = false;
+	return va;
+}
+
+
+static void
+free_va(mali_cookie* cookie, uint64 start, uint64 size)
+{
+	if (size == 0)
+		return;
+
+	uint32 i = 0;
+	while (i < cookie->vaFreeCount && cookie->vaFree[i].start < start)
+		i++;
+
+	// Merge with the preceding range when adjacent.
+	if (i > 0 && cookie->vaFree[i - 1].start + cookie->vaFree[i - 1].size
+			== start) {
+		cookie->vaFree[i - 1].size += size;
+		if (i < cookie->vaFreeCount
+				&& cookie->vaFree[i - 1].start + cookie->vaFree[i - 1].size
+					== cookie->vaFree[i].start) {
+			cookie->vaFree[i - 1].size += cookie->vaFree[i].size;
+			for (uint32 j = i; j + 1 < cookie->vaFreeCount; j++)
+				cookie->vaFree[j] = cookie->vaFree[j + 1];
+			cookie->vaFreeCount--;
+		}
+		return;
+	}
+
+	// Merge with the following range when adjacent.
+	if (i < cookie->vaFreeCount && start + size == cookie->vaFree[i].start) {
+		cookie->vaFree[i].start = start;
+		cookie->vaFree[i].size += size;
+		return;
+	}
+
+	if (cookie->vaFreeCount >= MALI_VA_FREE_RANGES)
+		return;	// drop the range; the bump allocator continues
+
+	for (uint32 j = cookie->vaFreeCount; j > i; j--)
+		cookie->vaFree[j] = cookie->vaFree[j - 1];
+	cookie->vaFree[i].start = start;
+	cookie->vaFree[i].size = size;
+	cookie->vaFreeCount++;
+}
 
 
 struct mali_bo {
@@ -1250,6 +1344,8 @@ ensure_abi_ready(mali_cookie* cookie)
 	cookie->vmUsed = false;
 	cookie->vmHandle = 1;
 	cookie->vmNextVa = MALI_VM_VA_BASE;
+	cookie->vaFreeCount = 0;
+	cookie->vaExhausted = false;
 	return true;
 }
 
@@ -1302,6 +1398,7 @@ free_bo(mali_client* client, mali_bo* bo)
 	if (bo->mapped) {
 		clear_bo_ptes(cookie, bo);
 		update_as(cookie);
+		free_va(cookie, bo->gpuVa, bo->size);
 		bo->mapped = false;
 	}
 	// The clone lives in the caller's team; FREE runs in that team, so the
@@ -1371,8 +1468,11 @@ abi_vm_create(mali_cookie* cookie, void* buffer, size_t length)
 	if (!ensure_abi_ready(cookie))
 		return B_ERROR;
 
-	if (!cookie->vmUsed)
+	if (!cookie->vmUsed) {
 		cookie->vmNextVa = MALI_VM_VA_BASE;
+		cookie->vaFreeCount = 0;
+		cookie->vaExhausted = false;
+	}
 	cookie->vmUsed = true;
 	memset(args.reserved, 0, sizeof(args.reserved));
 	args.handle = cookie->vmHandle;
@@ -1396,6 +1496,9 @@ abi_vm_destroy(mali_cookie* cookie, void* buffer, size_t length)
 		return B_BUSY;
 
 	cookie->vmUsed = false;
+	cookie->vmNextVa = MALI_VM_VA_BASE;
+	cookie->vaFreeCount = 0;
+	cookie->vaExhausted = false;
 	memset(args.reserved, 0, sizeof(args.reserved));
 	args.handle = 0;
 
@@ -1435,24 +1538,26 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 			break;
 		}
 	}
-	if (bo == NULL)
+	if (bo == NULL) {
+		if (!cookie->boExhausted)
+			dprintf("mali: BO table full (%d slots)\n", MALI_MAX_BOS);
+		cookie->boExhausted = true;
 		return B_NO_MEMORY;
+	}
+	cookie->boExhausted = false;
 
-	const uint64 va = (cookie->vmNextVa + B_PAGE_SIZE - 1)
-		& ~(uint64)(B_PAGE_SIZE - 1);
-	if (va < MALI_VM_VA_BASE || va + size > MALI_VM_VA_BASE + MALI_VM_VA_SIZE
-			|| va + size > MALI_MAX_VA)
+	const uint64 va = alloc_va(cookie, size);
+	if (va == 0)
 		return B_BUFFER_OVERFLOW;
-	if (((va >> 21) & 0x1ff) == 0
-			|| (((va + size - 1) >> 21) & 0x1ff) > MALI_MMU_L3_COUNT)
-		return B_BAD_VALUE;
 
 	void* cpu = NULL;
 	area_id area = create_area("mali bo", &cpu, B_ANY_KERNEL_ADDRESS, size,
 		B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
-	if (area < B_OK)
+	if (area < B_OK) {
+		free_va(cookie, va, size);
 		return area;
+	}
 
 	phys_addr_t* pages = (phys_addr_t*)malloc(
 		pageCount * sizeof(phys_addr_t));
@@ -1462,6 +1567,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		free(pages);
 		free(entries);
 		delete_area(area);
+		free_va(cookie, va, size);
 		return B_NO_MEMORY;
 	}
 
@@ -1472,6 +1578,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		free(pages);
 		free(entries);
 		delete_area(area);
+		free_va(cookie, va, size);
 		return mapStatus;
 	}
 	uint32 filled = 0;
@@ -1485,6 +1592,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 	if (filled != pageCount) {
 		free(pages);
 		delete_area(area);
+		free_va(cookie, va, size);
 		return B_ERROR;
 	}
 
@@ -1492,6 +1600,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		if (pages[i] >= (1ull << 40)) {
 			free(pages);
 			delete_area(area);
+			free_va(cookie, va, size);
 			return B_BAD_VALUE;
 		}
 	}
@@ -1500,8 +1609,11 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		const uint64 pageVa = va + (uint64)i * B_PAGE_SIZE;
 		uint64* l3 = l3_for_va(cookie, pageVa);
 		if (l3 == NULL) {
+			clear_pte_range(cookie, va, pageCount);
+			update_as(cookie);
 			free(pages);
 			delete_area(area);
+			free_va(cookie, va, size);
 			return B_BAD_VALUE;
 		}
 		uint64 attributes = MALI_AS_SHAREABLE | MALI_AS_ACCESS | 0x1;
@@ -1515,6 +1627,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		update_as(cookie);
 		free(pages);
 		delete_area(area);
+		free_va(cookie, va, size);
 		return B_ERROR;
 	}
 
@@ -1529,6 +1642,7 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 			update_as(cookie);
 			free(pages);
 			delete_area(area);
+			free_va(cookie, va, size);
 			return mapArea;
 		}
 	}
