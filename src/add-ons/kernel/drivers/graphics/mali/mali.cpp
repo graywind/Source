@@ -1767,15 +1767,23 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 	const bigtime_t deadline = system_time() + timeout / 1000;
 
 	// Midgard job slots have fixed roles: fragment chains run on slot 0 and
-	// vertex/tiler chains on slot 1. Panfrost starts a tiler chain with a
-	// write-value job, so the first job header's type identifies the chain.
-	const uint8* chainStart = (const uint8*)chainBo->cpu
-		+ (args.chain_va - chainBo->gpuVa);
-	uint32 firstFlags;
-	cache_clean_invalidate((void*)chainStart, 64);
-	memcpy(&firstFlags, chainStart + 16, sizeof(firstFlags));
-	const uint32 firstType = (firstFlags >> 1) & 0x7f;
-	const uint32 slot = firstType == 9 ? 0 : 1;	// 9 = fragment job
+	// vertex/tiler chains on slot 1. The class comes from Mesa's submit
+	// requirements (PANFROST_JD_REQ_FS is bit 0). A zero word is either a
+	// vertex/tiler chain or a chain from a pre-0.6 client that does not send
+	// requirements; fall back to the chain header for those. A stale read
+	// still selects the vertex slot, which is right for vertex/tiler chains.
+	uint32 slot;
+	if ((args.requirements & 1) != 0) {
+		slot = 0;
+	} else {
+		const uint8* chainStart = (const uint8*)chainBo->cpu
+			+ (args.chain_va - chainBo->gpuVa);
+		uint32 firstFlags;
+		cache_clean_invalidate((void*)chainStart, 64);
+		memcpy(&firstFlags, chainStart + 16, sizeof(firstFlags));
+		const uint32 firstType = (firstFlags >> 1) & 0x7f;
+		slot = firstType == 9 ? 0 : 1;	// 9 = fragment job
+	}
 
 	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0x10001u << slot);
 	reg_write64(cookie->gpu, GPU_JS(slot) + JS_AFFINITY, 0xf);
@@ -1834,13 +1842,13 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 		cache_clean_invalidate((void*)chainCpu, sizeof(words));
 		memcpy(words, chainCpu, sizeof(words));
 
-		dprintf("mali: submit chain %#" B_PRIx64 " failed: slot %u first type"
-			" %u JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32
+		dprintf("mali: submit chain %#" B_PRIx64 " failed: slot %u requirements"
+			" %#x JS_STATUS %#08" B_PRIx32 " JS_STATE %#08" B_PRIx32
 			" JOB_INT %#08" B_PRIx32
 			" MMU_INT %#08" B_PRIx32 " AS_FAULT %#08" B_PRIx32
 			" AS_ADDR %#" B_PRIx64 " HEAD %#" B_PRIx64 "\n",
-			args.chain_va, slot, firstType, status, jsState, jobInt, mmuInt,
-			asFault, asAddress, head);
+			args.chain_va, slot, args.requirements, status, jsState, jobInt,
+			mmuInt, asFault, asAddress, head);
 		dprintf("mali: GPU_INT %#08" B_PRIx32 " FAULT_STATUS %#08" B_PRIx32
 			" FAULT_ADDRESS %#" B_PRIx64 "\n", gpuInt, faultStatus,
 			faultAddress);
@@ -1853,7 +1861,7 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 	const status_t result = done ? B_OK : (error ? B_IO_ERROR : B_TIMED_OUT);
 	args.fence = create_fence(client, result);
 	args.status = status;
-	memset(args.reserved, 0, sizeof(args.reserved));
+	args.reserved = 0;
 
 	user_memcpy(buffer, &args, sizeof(args));
 	return result;

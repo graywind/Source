@@ -16,7 +16,7 @@
 
 
 #define MALI_ABI_MAJOR		0
-#define MALI_ABI_MINOR		5
+#define MALI_ABI_MINOR		6
 
 #define MALI_ABI_MAGIC		0x4d414c49u		/* 'MALI' */
 
@@ -114,7 +114,8 @@ struct mali_submit {
 	uint64	timeout_ns;		/* in: 0 = default */
 	uint32	fence;			/* out */
 	uint32	status;			/* out: job status register */
-	uint32	reserved[2];
+	uint32	requirements;	/* in: PANFROST_JD_REQ_* bits; bit 0 = fragment */
+	uint32	reserved;
 };
 
 struct mali_fence_wait {
