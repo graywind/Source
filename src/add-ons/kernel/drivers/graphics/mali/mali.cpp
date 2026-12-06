@@ -102,6 +102,7 @@
 #define GPU_AS(n)				(0x2400 + (n) * 0x40)
 #define AS_TRANSTAB				0x00
 #define AS_MEMATTR				0x08
+#define AS_LOCKADDR				0x10
 #define AS_COMMAND				0x18
 #define AS_FAULTSTATUS			0x1c
 #define AS_FAULTADDRESS			0x20
@@ -110,7 +111,14 @@
 #define AS_FAULTEXTRA			0x38
 
 #define AS_COMMAND_UPDATE		1
+#define AS_COMMAND_LOCK			2
+#define AS_COMMAND_FLUSH_PT		4
 #define AS_STATUS_ACTIVE		(1u << 0)
+
+// Lock the whole address space (VA 0, 2 GiB) before a page-table flush. The
+// region field holds log2(size) - 1; 2 GiB covers the bring-up page and the
+// 512 MiB ABI window.
+#define MALI_AS_LOCK_ALL		((uint64)30)
 
 // MMU interrupt block (one bit per address space).
 #define GPU_MMU_INT_RAWSTAT		0x2000
@@ -1253,6 +1261,16 @@ update_as(mali_cookie* cookie)
 	if (!wait_as_idle(cookie, 0, 100 * 1000))
 		return false;
 	reg_write(cookie->gpu, GPU_AS(0) + AS_COMMAND, AS_COMMAND_UPDATE);
+	if (!wait_as_idle(cookie, 0, 100 * 1000))
+		return false;
+
+	// Page-table changes must invalidate the MMU's cached translations and
+	// walk entries for the changed range; lock the whole space and flush it.
+	reg_write64(cookie->gpu, GPU_AS(0) + AS_LOCKADDR, MALI_AS_LOCK_ALL);
+	reg_write(cookie->gpu, GPU_AS(0) + AS_COMMAND, AS_COMMAND_LOCK);
+	if (!wait_as_idle(cookie, 0, 100 * 1000))
+		return false;
+	reg_write(cookie->gpu, GPU_AS(0) + AS_COMMAND, AS_COMMAND_FLUSH_PT);
 	return wait_as_idle(cookie, 0, 100 * 1000);
 }
 
