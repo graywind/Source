@@ -1707,6 +1707,12 @@ abi_sync(mali_client* client, void* buffer, size_t length)
 	mali_bo* bo = find_bo(client, args.handle);
 	if (bo == NULL || !bo->mapped)
 		return B_BAD_VALUE;
+	// GPU-only buffers have no CPU mapping: the CPU never writes or reads them
+	// (the tiler heap and varying buffers), so there is nothing to clean or
+	// invalidate. Syncing the 128 MiB tiler heap would otherwise dominate every
+	// draw submit.
+	if ((bo->flags & MALI_BO_NO_CPU_MAP) != 0)
+		return B_OK;
 	if (args.offset > bo->size)
 		return B_BAD_VALUE;
 
