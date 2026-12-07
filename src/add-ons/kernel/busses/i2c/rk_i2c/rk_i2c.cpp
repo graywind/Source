@@ -6,6 +6,8 @@
  *
  * Ported-from: OpenBSD sys/dev/fdt/rkiic.c 1.8
  * Ported-from-license: ISC
+ * Ported-from: NetBSD sys/arch/arm/rockchip/rk_i2c.c 1.14 (slave NAK)
+ * Ported-from-license: BSD-2-Clause
  *
  * Rockchip I2C controller ("rockchip,rk3399-i2c"), as on the Pinebook Pro
  * (i2c0 with the RK808 PMIC). The children of the device tree node are
@@ -57,6 +59,7 @@ enum {
 	kRkI2cMTxCnt		= 0x0010,
 	kRkI2cMRxCnt		= 0x0014,
 	kRkI2cIpd			= 0x001c,
+	kRkI2cIpdNakrcv		= 1 << 6,
 	kRkI2cIpdStop		= 1 << 5,
 	kRkI2cIpdStart		= 1 << 4,
 	kRkI2cIpdMbrf		= 1 << 3,
@@ -469,7 +472,16 @@ status_t
 RkI2c::WaitInterrupt(uint32 bit)
 {
 	for (uint32 i = 0; i < kPollTimeout; i++) {
-		if ((Read32(kRkI2cIpd) & bit) != 0)
+		uint32 ipd = Read32(kRkI2cIpd);
+
+		// A NAK from the slave is an error, also when the transfer
+		// completion bit is set at the same time (as in NetBSD rk_i2c).
+		if ((ipd & kRkI2cIpdNakrcv) != 0) {
+			Write32(kRkI2cIpd, kRkI2cIpdNakrcv);
+			return B_IO_ERROR;
+		}
+
+		if ((ipd & bit) != 0)
 			return B_OK;
 		spin(kPollDelay);
 	}
