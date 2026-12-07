@@ -58,10 +58,19 @@ struct service {
 	uint32			update;
 	bool			stand_alone;
 	pid_t			process;
+	uint32			watch_token;
 
 	~service();
 	bool operator!=(const struct service& other) const;
 	bool operator==(const struct service& other) const;
+};
+
+
+struct service_watch {
+	Services*	services;
+	std::string	name;
+	uint32		token;
+	pid_t		process;
 };
 
 
@@ -142,6 +151,8 @@ service::operator==(const struct service& other) const
 Services::Services(const BMessage& services)
 	:
 	fListener(-1),
+	fNextWatchToken(0),
+	fQuitting(false),
 	fUpdate(0),
 	fMaxSocket(0)
 {
@@ -172,6 +183,11 @@ Services::Services(const BMessage& services)
 
 Services::~Services()
 {
+	{
+		BAutolock locker(fLock);
+		fQuitting = true;
+	}
+
 	wait_for_thread(fListener, NULL);
 
 	close(fReadPipe);
@@ -179,9 +195,18 @@ Services::~Services()
 
 	// stop all services
 
-	while (!fNameMap.empty()) {
-		_StopService(fNameMap.begin()->second);
+	{
+		BAutolock locker(fLock);
+		while (!fNameMap.empty()) {
+			_StopService(fNameMap.begin()->second);
+		}
 	}
+
+	// The watchers exit once they see fQuitting, but they can be blocked on
+	// a child that has not terminated yet; stopping the services above sends
+	// it the SIGTERM that ends that wait.
+	for (size_t i = 0; i < fWatchers.size(); i++)
+		wait_for_thread(fWatchers[i], NULL);
 }
 
 
@@ -240,13 +265,16 @@ status_t
 Services::_StartService(struct service& service)
 {
 	if (service.stand_alone && service.process == -1) {
-		status_t status = _LaunchService(service, -1);
-		if (status == B_OK) {
-			// add service
-			fNameMap[service.name] = &service;
-			service.update = fUpdate;
-		}
-		return status;
+		// A failed launch is not fatal: on a freshly flashed image the
+		// service can exit (or not exist yet) until package activation has
+		// finished, so the watcher retries it with a bounded backoff.
+		_LaunchService(service, -1);
+
+		// add service
+		fNameMap[service.name] = &service;
+		service.update = fUpdate;
+		_StartWatcher(service);
+		return B_OK;
 	}
 
 	// create socket
@@ -353,6 +381,7 @@ Services::_ToService(const BMessage& message, struct service*& service)
 	service->name = settings.Name();
 	service->stand_alone = settings.IsStandAlone();
 	service->process = -1;
+	service->watch_token = 0;
 
 	// Copy launch arguments
 	for (int32 i = 0; i < settings.CountArguments(); i++)
@@ -479,6 +508,148 @@ Services::_LaunchService(struct service& service, int socket)
 		close(socket);
 
 	return B_OK;
+}
+
+
+void
+Services::_StartWatcher(struct service& service)
+{
+	service.watch_token = ++fNextWatchToken;
+
+	struct service_watch* watch = new (std::nothrow) service_watch;
+	if (watch == NULL)
+		return;
+
+	watch->services = this;
+	watch->name = service.name;
+	watch->token = service.watch_token;
+	watch->process = service.process;
+
+	thread_id thread = spawn_thread(_WatchService, "service watcher",
+		B_LOW_PRIORITY, watch);
+	if (thread < B_OK) {
+		delete watch;
+		return;
+	}
+
+	fWatchers.push_back(thread);
+	resume_thread(thread);
+}
+
+
+struct service*
+Services::_FindWatchedService(const struct service_watch& watch)
+{
+	ServiceNameMap::iterator iterator = fNameMap.find(watch.name);
+	if (iterator == fNameMap.end()
+		|| iterator->second->watch_token != watch.token)
+		return NULL;
+
+	return iterator->second;
+}
+
+
+/*static*/ status_t
+Services::_WatchService(void* _watch)
+{
+	struct service_watch* watch = (struct service_watch*)_watch;
+	Services* self = watch->services;
+	status_t status = self->_WatchService(watch);
+	delete watch;
+	return status;
+}
+
+
+status_t
+Services::_WatchService(struct service_watch* watch)
+{
+	// Supervise a stand-alone service: when it exits, restart it with a
+	// bounded exponential backoff. A service that ran for a while before
+	// exiting gets a fresh budget; one that keeps exiting is given up on so
+	// that a broken service cannot loop forever.
+	static const int32 kMaxRetries = 12;
+	static const bigtime_t kMaxDelay = 60 * 1000000LL;
+	static const bigtime_t kStableTime = 60 * 1000000LL;
+
+	int32 retries = 0;
+	pid_t child = watch->process;
+	bool hasChild = child >= 0;
+	bigtime_t launchedAt = system_time();
+
+	while (true) {
+		bigtime_t ranFor = 0;
+		if (hasChild) {
+			status_t exitStatus;
+			wait_for_thread(child, &exitStatus);
+			ranFor = system_time() - launchedAt;
+			hasChild = false;
+		}
+
+		BAutolock locker(fLock);
+		if (fQuitting)
+			return B_OK;
+
+		struct service* service = _FindWatchedService(*watch);
+		if (service == NULL)
+			return B_OK;
+
+		// Do not let a later stop signal a process that is already gone.
+		service->process = -1;
+
+		if (ranFor >= kStableTime)
+			retries = 0;
+
+		if (retries >= kMaxRetries) {
+			printf("Service '%s' keeps exiting, giving up on it\n",
+				watch->name.c_str());
+			return B_OK;
+		}
+
+		bigtime_t delay = 1000000LL << (retries < 6 ? retries : 6);
+		if (delay > kMaxDelay)
+			delay = kMaxDelay;
+		retries++;
+
+		printf("Service '%s' exited, restarting it in %" B_PRIdBIGTIME
+			" ms\n", watch->name.c_str(), delay / 1000);
+
+		locker.Unlock();
+
+		if (!_Sleep(delay))
+			return B_OK;
+
+		locker.Lock();
+		if (fQuitting)
+			return B_OK;
+
+		service = _FindWatchedService(*watch);
+		if (service == NULL)
+			return B_OK;
+
+		_LaunchService(*service, -1);
+		if (service->process >= 0) {
+			child = service->process;
+			hasChild = true;
+			launchedAt = system_time();
+		}
+	}
+}
+
+
+bool
+Services::_Sleep(bigtime_t microseconds)
+{
+	static const bigtime_t kSlice = 100000LL;
+	while (microseconds > 0) {
+		bigtime_t slice = microseconds < kSlice ? microseconds : kSlice;
+		snooze(slice);
+		microseconds -= slice;
+
+		BAutolock locker(fLock);
+		if (fQuitting)
+			return false;
+	}
+	return true;
 }
 
 

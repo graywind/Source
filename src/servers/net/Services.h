@@ -14,11 +14,13 @@
 
 #include <map>
 #include <string>
+#include <vector>
 #include <sys/select.h>
 
 
 struct service;
 struct service_connection;
+struct service_watch;
 typedef std::map<std::string, service*> ServiceNameMap;
 typedef std::map<int, service_connection*> ServiceSocketMap;
 
@@ -42,11 +44,20 @@ private:
 			void				_Update(const BMessage& services);
 			status_t			_LaunchService(struct service& service,
 									int socket);
+			void				_StartWatcher(struct service& service);
+			struct service*		_FindWatchedService(
+									const struct service_watch& watch);
+			status_t			_WatchService(struct service_watch* watch);
+			bool				_Sleep(bigtime_t microseconds);
 			status_t			_Listener();
 	static	status_t			_Listener(void* self);
+	static	status_t			_WatchService(void* watch);
 
 private:
 			thread_id			fListener;
+			std::vector<thread_id> fWatchers;
+			uint32				fNextWatchToken;
+			bool				fQuitting;
 			BLocker				fLock;
 			ServiceNameMap		fNameMap;
 			ServiceSocketMap	fSocketMap;
