@@ -442,8 +442,8 @@ for repository in $(HAIKU_REPOSITORIES) {
 	# arm64: upstream builds no arm64 packages, so a shipped config would
 	# point at a 404. Renku is the update source there.
 	if $(HAIKU_PACKAGING_ARCH) = arm64
-		&& ( $(repository:G) = HaikuPorts
-			|| $(repository:G) = HaikuPortsCross ) {
+		&& ( $(repository:G=) = HaikuPorts
+			|| $(repository:G=) = HaikuPortsCross ) {
 		continue ;
 	}
 
