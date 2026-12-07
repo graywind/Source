@@ -455,6 +455,46 @@ cache_clean_invalidate(void* address, size_t size)
 }
 
 
+// Clean by VA to the point of coherency: the CPU wrote, the GPU will read.
+static void
+cache_clean(void* address, size_t size)
+{
+#if defined(__aarch64__)
+	uint64 ctr;
+	__asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+	const addr_t line = 4 << ((ctr >> 16) & 0xf);
+	const addr_t start = (addr_t)address & ~(line - 1);
+	const addr_t end = (addr_t)address + size;
+	for (addr_t p = start; p < end; p += line)
+		__asm__ __volatile__("dc cvac, %0" : : "r"(p) : "memory");
+	__asm__ __volatile__("dsb sy" : : : "memory");
+#else
+	(void)address;
+	(void)size;
+#endif
+}
+
+
+// Invalidate by VA to the point of coherency: the GPU wrote, the CPU will read.
+static void
+cache_invalidate(void* address, size_t size)
+{
+#if defined(__aarch64__)
+	uint64 ctr;
+	__asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+	const addr_t line = 4 << ((ctr >> 16) & 0xf);
+	const addr_t start = (addr_t)address & ~(line - 1);
+	const addr_t end = (addr_t)address + size;
+	for (addr_t p = start; p < end; p += line)
+		__asm__ __volatile__("dc ivac, %0" : : "r"(p) : "memory");
+	__asm__ __volatile__("dsb sy" : : : "memory");
+#else
+	(void)address;
+	(void)size;
+#endif
+}
+
+
 static void
 say(mali_cookie* cookie, const char* format, ...)
 {
@@ -1741,7 +1781,15 @@ abi_sync(mali_client* client, void* buffer, size_t length)
 	if (size == 0)
 		return B_OK;
 
-	cache_clean_invalidate((uint8*)bo->cpu + args.offset, (size_t)size);
+	// Direction-aware maintenance: the backend syncs the whole handle set in
+	// both directions around every submit. Clean for the GPU's reads,
+	// invalidate for the CPU's reads.
+	if (args.flags == MALI_SYNC_TO_DEVICE)
+		cache_clean((uint8*)bo->cpu + args.offset, (size_t)size);
+	else if (args.flags == MALI_SYNC_FROM_DEVICE)
+		cache_invalidate((uint8*)bo->cpu + args.offset, (size_t)size);
+	else
+		cache_clean_invalidate((uint8*)bo->cpu + args.offset, (size_t)size);
 	return B_OK;
 }
 
