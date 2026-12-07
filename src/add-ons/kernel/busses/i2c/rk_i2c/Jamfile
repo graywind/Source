@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel busses i2c rk_i2c ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers i2c ;
+UsePrivateKernelHeaders ;
+
+KernelAddon rk_i2c :
+	rk_i2c.cpp
+	;
