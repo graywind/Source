@@ -548,6 +548,23 @@ power_on(mali_cookie* cookie)
 		reg_read(cookie->cru, CRU_CLKGATE_CON(13)),
 		reg_read(cookie->cru, CRU_CLKGATE_CON(30)));
 
+	// The firmware leaves aclk_gpu_pre muxed to the NPLL, which it has not
+	// brought up as the GPU clock, so the GPU runs at a reference-slow rate.
+	// Select the GPLL divided by two instead: the GPLL is always programmed
+	// (594 MHz), and 297 MHz is an operating point the default GPU voltage
+	// supports.
+	//
+	// Register facts: CLKSEL_CON(13) holds the mux in bits [7:5] with the
+	// parents { PPLL, CPLL, GPLL, NPLL } and the divider in bits [4:0]
+	// (divider = field + 1); CRU writes use the high 16 bits as the write
+	// mask. Verified against NetBSD's rk3399_cru.c (BSD-2) and the Linux
+	// clk-rk3399/clk-pll encodings ([GPL] behaviour facts, no code copied).
+	reg_write(cookie->cru, CRU_CLKSEL_CON(13),
+		((uint32)0xffu << 16) | (2u << 5) | 1u);
+	snooze(1000);
+	say(cookie, "clock: GPU on GPLL/2, CLKSEL_CON(13) %#08" B_PRIx32 "\n",
+		reg_read(cookie->cru, CRU_CLKSEL_CON(13)));
+
 	bool wasOff = (reg_read(cookie->pmu, PMU_PWRDN_ST) & PMU_PD_GPU) != 0;
 	say(cookie, "PMU: PWRDN_ST %#08" B_PRIx32 " (%s)\n",
 		reg_read(cookie->pmu, PMU_PWRDN_ST), wasOff ? "off" : "on");
