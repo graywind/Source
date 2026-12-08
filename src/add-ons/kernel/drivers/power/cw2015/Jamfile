@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons/kernel/drivers/power cw2015 ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers device i2c ;
+UsePrivateKernelHeaders ;
+
+KernelAddon cw2015 :
+	cw2015.cpp
+	;

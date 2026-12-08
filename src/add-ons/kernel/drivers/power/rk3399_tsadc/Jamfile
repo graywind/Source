@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power rk3399_tsadc ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers device fdt ;
+UsePrivateKernelHeaders ;
+
+KernelAddon rk3399_tsadc :
+	rk3399_tsadc.cpp
+	;

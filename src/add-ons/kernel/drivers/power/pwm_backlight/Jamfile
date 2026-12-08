@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power pwm_backlight ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers device ;
+UsePrivateKernelHeaders ;
+
+KernelAddon pwm_backlight :
+	pwm_backlight.cpp
+	;
