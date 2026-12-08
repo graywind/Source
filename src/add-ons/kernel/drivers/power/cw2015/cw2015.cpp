@@ -5,9 +5,10 @@
  * SPDX-License-Identifier: MIT
  *
  * Cellwise CW2015 battery fuel gauge, seen on the Pinebook Pro's i2c4 at
- * address 0x62. Read-only probe: it reads the chip version, the cell voltage
- * and the state of charge once at attach and logs them; it writes nothing, so
- * the gauge's running configuration and battery profile are left untouched.
+ * address 0x62. The driver binds the device, logs one reading at attach and
+ * publishes /dev/power/battery with a live get-info control. It writes
+ * nothing to the chip, so the gauge's running configuration and battery
+ * profile are left untouched.
  *
  * Register facts and the voltage scaling (305 uV per ADC step, approximated
  * as raw * 312 / 1024 mV) follow Linux's cw2015_battery.c ([GPL] behaviour
@@ -19,13 +20,17 @@
 #include <i2c.h>
 #include <KernelExport.h>
 
+#include <battery.h>
+
 #include <new>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 
 #define CW2015_DRIVER_NAME "drivers/power/cw2015/driver_v1"
+#define CW2015_DEVICE_NAME "drivers/power/cw2015/device_v1"
 
 #define CW2015_REG_VERSION	0x00
 #define CW2015_REG_VCELL	0x02
@@ -55,41 +60,126 @@ cw2015_read(cw2015_device* device, uint8 reg, uint8* data, size_t length)
 }
 
 
-static void
-cw2015_probe(cw2015_device* device)
+static status_t
+cw2015_read_info(cw2015_device* device, battery_info* info)
 {
 	uint8 version = 0;
 	status_t status = cw2015_read(device, CW2015_REG_VERSION, &version, 1);
-	if (status != B_OK) {
-		dprintf("cw2015: attached, version read failed: %s\n",
-			strerror(status));
-		return;
-	}
+	if (status != B_OK)
+		return status;
 
 	uint8 voltageRaw[2] = { 0, 0 };
 	status = cw2015_read(device, CW2015_REG_VCELL, voltageRaw,
 		sizeof(voltageRaw));
+	if (status != B_OK)
+		return status;
 
 	uint8 socRaw[2] = { 0, 0 };
-	status_t socStatus = cw2015_read(device, CW2015_REG_SOC, socRaw,
-		sizeof(socRaw));
-
-	if (status != B_OK || socStatus != B_OK) {
-		dprintf("cw2015: attached, version %#04x, data read failed: %s\n",
-			version, strerror(status != B_OK ? status : socStatus));
-		return;
-	}
+	status = cw2015_read(device, CW2015_REG_SOC, socRaw, sizeof(socRaw));
+	if (status != B_OK)
+		return status;
 
 	// The data registers are big-endian 16-bit; the state of charge is the
 	// high byte (percent), the voltage is the raw ADC word.
 	const uint32 cellRaw = ((uint32)voltageRaw[0] << 8) | voltageRaw[1];
-	const uint32 millivolts = cellRaw * 312 / 1024;
-	const uint32 soc = socRaw[0];
+
+	info->version = version;
+	info->raw = cellRaw;
+	info->millivolts = cellRaw * 312 / 1024;
+	info->percent = socRaw[0];
+	return B_OK;
+}
+
+
+static void
+cw2015_probe(cw2015_device* device)
+{
+	battery_info info;
+	status_t status = cw2015_read_info(device, &info);
+	if (status != B_OK) {
+		dprintf("cw2015: attached, read failed: %s\n", strerror(status));
+		return;
+	}
 
 	dprintf("cw2015: attached, version %#04x, %" B_PRIu32 " mV, %"
-		B_PRIu32 "%% (raw %#06" B_PRIx32 ")\n", version, millivolts, soc,
-		cellRaw);
+		B_PRIu32 "%% (raw %#06" B_PRIx32 ")\n", info.version,
+		info.millivolts, info.percent, info.raw);
 }
+
+
+static status_t
+cw2015_open(void* cookie, const char* path, int openMode, void** _cookie)
+{
+	*_cookie = cookie;
+	return B_OK;
+}
+
+
+static status_t
+cw2015_close(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+cw2015_free(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+cw2015_control(void* cookie, uint32 op, void* data, size_t length)
+{
+	cw2015_device* device = (cw2015_device*)cookie;
+	if (op != BATTERY_IOCTL_GET_INFO || data == NULL
+			|| length != sizeof(battery_info))
+		return B_BAD_VALUE;
+
+	battery_info info;
+	status_t status = cw2015_read_info(device, &info);
+	if (status != B_OK)
+		return status;
+
+	memcpy(data, &info, sizeof(info));
+	return B_OK;
+}
+
+
+static status_t
+cw2015_init_device(void* _driverCookie, void** _cookie)
+{
+	*_cookie = _driverCookie;
+	return B_OK;
+}
+
+
+static void
+cw2015_uninit_device(void* _cookie)
+{
+}
+
+
+static device_module_info sCw2015DeviceModule = {
+	{
+		CW2015_DEVICE_NAME,
+		0,
+		NULL
+	},
+	cw2015_init_device,
+	cw2015_uninit_device,
+	NULL,
+	cw2015_open,
+	cw2015_close,
+	cw2015_free,
+	NULL,	// read
+	NULL,	// write
+	NULL,	// ioctl
+	cw2015_control,
+	NULL,	// select
+	NULL	// deselect
+};
 
 
 static float
@@ -117,11 +207,22 @@ cw2015_register_device(device_node* node)
 	device_attr attrs[] = {
 		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
 			{ .string = "Cellwise CW2015 battery gauge" }},
+		{ B_DEVICE_FLAGS, B_UINT32_TYPE,
+			{ .ui32 = B_KEEP_DRIVER_LOADED }},
 		{ NULL }
 	};
 
 	return sDeviceManager->register_node(node, CW2015_DRIVER_NAME, attrs,
 		NULL, NULL);
+}
+
+
+static status_t
+cw2015_register_child_devices(void* cookie)
+{
+	cw2015_device* device = (cw2015_device*)cookie;
+	return sDeviceManager->publish_device(device->node, "power/battery",
+		CW2015_DEVICE_NAME);
 }
 
 
@@ -173,7 +274,7 @@ static driver_module_info sCw2015DriverModule = {
 	cw2015_register_device,
 	cw2015_init_driver,
 	cw2015_uninit_driver,
-	NULL,	// register_child_devices
+	cw2015_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
 };
@@ -187,5 +288,6 @@ module_dependency module_dependencies[] = {
 
 module_info* modules[] = {
 	(module_info*)&sCw2015DriverModule,
+	(module_info*)&sCw2015DeviceModule,
 	NULL
 };

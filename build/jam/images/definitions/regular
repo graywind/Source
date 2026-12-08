@@ -9,6 +9,7 @@ SYSTEM_BIN += userguide quicktour welcome ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
 	<bin>backlight
+	<bin>battery
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
