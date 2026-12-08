@@ -18,6 +18,26 @@
 
 #include "ObjectView.h"
 
+#include "GLFunctions.h"
+
+// gluPerspective equivalent: GLU is not available in this build, and the
+// app only needs the standard perspective matrix (SGI GLU math).
+static void
+perspective(GLdouble fovy, GLdouble aspect, GLdouble zNear, GLdouble zFar)
+{
+	const GLdouble f = 1.0 / tan(fovy * M_PI / 360.0);
+	GLdouble matrix[16] = {
+		f / aspect, 0, 0, 0,
+		0, f, 0, 0,
+		0, 0, (zFar + zNear) / (zNear - zFar), -1,
+		0, 0, (2 * zFar * zNear) / (zNear - zFar), 0
+	};
+	glMultMatrixd(matrix);
+}
+
+
+#include <math.h>
+
 #include <Application.h>
 #include <Catalog.h>
 #include <Cursor.h>
@@ -135,11 +155,12 @@ simonThread(void* cookie)
 
 ObjectView::ObjectView(BRect rect, const char *name, ulong resizingMode,
 	ulong options)
-	: BGLView(rect, name, resizingMode, 0, options),
+	: EGLView(rect, name, resizingMode),
 	fHistEntries(0),
 	fOldestEntry(0),
 	fFps(true),
 	fLimitFps(true),
+	fGLInitialized(false),
 	fLastGouraud(true),
 	fGouraud(true),
 	fLastZbuf(true),
@@ -196,22 +217,13 @@ ObjectView::~ObjectView()
 
 
 void
-ObjectView::AttachedToWindow()
+ObjectView::InitializeGL()
 {
 	float position[] = {0.0, 3.0, 3.0, 0.0};
 	float position1[] = {-3.0, -3.0, 3.0, 0.0};
 	float position2[] = {3.0, 0.0, 0.0, 0.0};
 	float local_view[] = {0.0, 0.0};
-//	float ambient[] = {0.1745, 0.03175, 0.03175};
-//	float diffuse[] = {0.61424, 0.10136, 0.10136};
-//	float specular[] = {0.727811, 0.626959, 0.626959};
-//	rgb_color black = {0, 0, 0, 255};
 	BRect bounds = Bounds();
-
-	BGLView::AttachedToWindow();
-	Window()->SetPulseRate(100000);
-
-	LockGL();
 
 	glEnable(GL_DITHER);
 	glEnable(GL_CULL_FACE);
@@ -255,9 +267,26 @@ ObjectView::AttachedToWindow()
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();
 
-	UnlockGL();
+}
 
-	fDrawThread = spawn_thread(simonThread, "Simon", B_NORMAL_PRIORITY, this);
+
+void
+ObjectView::AttachedToWindow()
+{
+	float position[] = {0.0, 3.0, 3.0, 0.0};
+	float position1[] = {-3.0, -3.0, 3.0, 0.0};
+	float position2[] = {3.0, 0.0, 0.0, 0.0};
+	float local_view[] = {0.0, 0.0};
+//	float ambient[] = {0.1745, 0.03175, 0.03175};
+//	float diffuse[] = {0.61424, 0.10136, 0.10136};
+//	float specular[] = {0.727811, 0.626959, 0.626959};
+//	rgb_color black = {0, 0, 0, 255};
+	BRect bounds = Bounds();
+
+	EGLView::AttachedToWindow();
+	Window()->SetPulseRate(100000);
+
+	fDrawThread = spawn_thread(simonThread, "Simon", B_NORMAL_PRIORITY, this);	fDrawThread = spawn_thread(simonThread, "Simon", B_NORMAL_PRIORITY, this);
 	resume_thread(fDrawThread);
 	fForceRedraw = true;
 	setEvent(drawEvent);
@@ -267,7 +296,7 @@ ObjectView::AttachedToWindow()
 void
 ObjectView::DetachedFromWindow()
 {
-	BGLView::DetachedFromWindow();
+	EGLView::DetachedFromWindow();
 
 	status_t dummy;
 	long locks = 0;
@@ -404,7 +433,7 @@ ObjectView::MessageReceived(BMessage* msg)
 		setEvent(drawEvent);
 	}
 
-	BGLView::MessageReceived(msg);
+	EGLView::MessageReceived(msg);
 }
 
 
@@ -557,7 +586,7 @@ ObjectView::MouseMoved(BPoint point, uint32 transit, const BMessage *msg)
 void
 ObjectView::FrameResized(float width, float height)
 {
-	BGLView::FrameResized(width, height);
+	EGLView::FrameResized(width, height);
 
 	LockGL();
 
@@ -574,7 +603,7 @@ ObjectView::FrameResized(float width, float height)
 	float scale = displayScale;
 
 	if (fPersp) {
-		gluPerspective(60, 1.0 / fYxRatio, 0.15, 120);
+		perspective(60, 1.0 / fYxRatio, 0.15, 120);
 	} else {
 		if (fYxRatio < 1) {
 			glOrtho(-scale / fYxRatio, scale / fYxRatio, -scale, scale, -1.0,
@@ -612,7 +641,7 @@ ObjectView::RepositionView()
 	float scale = displayScale;
 
 	if (fPersp) {
-		gluPerspective(60, 1.0 / fYxRatio, 0.15, 120);
+		perspective(60, 1.0 / fYxRatio, 0.15, 120);
 	} else {
 		if (fYxRatio < 1) {
 			glOrtho(-scale / fYxRatio, scale / fYxRatio, -scale, scale, -1.0,
@@ -768,6 +797,14 @@ void
 ObjectView::DrawFrame(bool noPause)
 {
 	LockGL();
+	if (!fGLInitialized) {
+		InitializeGL();
+		fGLInitialized = true;
+		printf("glteapot: GL initialized\n");
+	}
+	static int frames = 0;
+	if ((frames++ % 30) == 0)
+		printf("glteapot: frame %d\n", frames);
 	glClear(GL_COLOR_BUFFER_BIT | (fZbuf ? GL_DEPTH_BUFFER_BIT : 0));
 
 	fObjListLock.Lock();
@@ -837,6 +874,5 @@ ObjectView::DrawFrame(bool noPause)
 		fHistEntries = 0;
 		fOldestEntry = 0;
 	}
-	SwapBuffers();
 	UnlockGL();
 }

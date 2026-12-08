@@ -12,7 +12,7 @@
 #include "ObjectView.h"
 
 
-class TeapotWindow : public BDirectWindow {
+class TeapotWindow : public BWindow {
 	public:
 						TeapotWindow(BRect r, const char* name, window_type wt,
 							ulong something);

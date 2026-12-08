@@ -12,8 +12,9 @@
 #ifndef OBJECT_VIEW_H
 #define OBJECT_VIEW_H
 
-#include <GL/glu.h>
-#include <GLView.h>
+#include <Locker.h>
+
+#include "EGLView.h"
 
 #define kMsgFPS			'fps '
 #define kMsgLimitFps	'lfps'
@@ -52,7 +53,7 @@ struct TrackingInfo {
 	uint32		buttons;
 };
 
-class ObjectView : public BGLView {
+class ObjectView : public EGLView {
 	public:
 						ObjectView(BRect rect, const char* name,
 							ulong resizingMode, ulong options);
@@ -64,6 +65,7 @@ class ObjectView : public BGLView {
 
 		virtual	void	MessageReceived(BMessage* msg);
 		virtual	void	AttachedToWindow();
+				void	InitializeGL();
 		virtual	void	DetachedFromWindow();
 		virtual	void	FrameResized(float width, float height);
 				bool	SpinIt();
@@ -85,6 +87,7 @@ class ObjectView : public BGLView {
 		uint64			fLastFrame;
 		int32			fHistEntries,fOldestEntry;
 		bool			fFps, fLimitFps, fLastGouraud, fGouraud;
+		bool			fGLInitialized;
 		bool			fLastZbuf, fZbuf, fLastCulling, fCulling;
 		bool			fLastLighting, fLighting, fLastFilled, fFilled;
 		bool			fLastPersp, fPersp, fLastTextured, fTextured;

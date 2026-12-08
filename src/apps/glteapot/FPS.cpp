@@ -4,6 +4,8 @@
 */
 #include "FPS.h"
 
+#include "GLFunctions.h"
+
 FPS::FPS()
 {
 }
