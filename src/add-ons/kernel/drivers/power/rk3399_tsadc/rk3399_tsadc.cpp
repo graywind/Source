@@ -21,6 +21,8 @@
 #include <bus/FDT.h>
 
 #include <AutoDeleterOS.h>
+
+#include <thermal_sensor.h>
 #include <AutoDeleterDrivers.h>
 #include <KernelExport.h>
 #include <device_manager.h>
@@ -107,6 +109,9 @@ struct tsadc_device {
 
 
 static device_manager_info* sDeviceManager;
+
+// The attached controller, for the thermal sensor module. One TSADC per SoC.
+static tsadc_device* sAttachedDevice;
 
 
 static uint32
@@ -375,6 +380,7 @@ tsadc_init_driver(device_node* node, void** _cookie)
 		resume_thread(device->thread);
 
 	*_cookie = device;
+	sAttachedDevice = device;
 	return B_OK;
 }
 
@@ -383,11 +389,49 @@ static void
 tsadc_uninit_driver(void* cookie)
 {
 	tsadc_device* device = (tsadc_device*)cookie;
+	sAttachedDevice = NULL;
 	device->quitting = true;
 	if (device->thread >= B_OK)
 		wait_for_thread(device->thread, NULL);
 	delete device;
 }
+
+
+static status_t
+thermal_sensor_get_temperature(int32 channel, int32* milliDegrees)
+{
+	tsadc_device* device = sAttachedDevice;
+	if (device == NULL || milliDegrees == NULL)
+		return B_NO_INIT;
+
+	int32 cpu;
+	int32 gpu;
+	tsadc_sample(device, cpu, gpu);
+	*milliDegrees = channel == THERMAL_CHANNEL_GPU ? gpu : cpu;
+	return B_OK;
+}
+
+
+static status_t
+thermal_sensor_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+		case B_MODULE_UNINIT:
+			return B_OK;
+	}
+	return B_ERROR;
+}
+
+
+static thermal_sensor_module_info sThermalSensorModule = {
+	{
+		THERMAL_SENSOR_MODULE_NAME,
+		0,
+		thermal_sensor_std_ops
+	},
+	thermal_sensor_get_temperature
+};
 
 
 static driver_module_info sTsadcDriverModule = {
@@ -415,5 +459,6 @@ module_dependency module_dependencies[] = {
 
 module_info* modules[] = {
 	(module_info*)&sTsadcDriverModule,
+	(module_info*)&sThermalSensorModule,
 	NULL
 };

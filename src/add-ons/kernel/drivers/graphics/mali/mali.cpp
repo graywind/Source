@@ -38,6 +38,8 @@
 #include <bus/FDT.h>
 #include <i2c.h>
 #include <KernelExport.h>
+
+#include <thermal_sensor.h>
 #include <OS.h>
 #include <device_manager.h>
 #include <util/AutoLock.h>
@@ -240,6 +242,13 @@ struct mali_cookie {
 	uint32				idleReq;
 	bool				poweredByUs;
 	bool				clocksEnabledByUs;
+
+	// Load/thermal governor (starts on the first successful power-up).
+	thread_id			governorThread;
+	volatile bool		governorQuit;
+	bool				governorStarted;
+	bigtime_t			lastSubmit;
+	int32				lastGpuTemp;
 
 	// P2: buffer object and LPAE page tables.
 	area_id				boArea;
@@ -882,6 +891,10 @@ select_gpu_opp(mali_cookie* cookie, uint32 index)
 }
 
 
+static void
+start_governor(mali_cookie* cookie);
+
+
 // The clock and the domain have to be up before any GPU register is touched;
 // register accesses to an unclocked block can stall the bus.
 static bool
@@ -934,6 +947,7 @@ power_on(mali_cookie* cookie)
 
 	// Give the domain time to settle before the first register access.
 	snooze(1000);
+	start_governor(cookie);
 	return true;
 }
 
@@ -1071,6 +1085,99 @@ wait_as_idle(mali_cookie* cookie, uint32 as, bigtime_t timeout)
 		snooze(100);
 	}
 	return true;
+}
+
+
+static int32
+governor_thread(void* data)
+{
+	mali_cookie* cookie = (mali_cookie*)data;
+
+	thermal_sensor_module_info* sensor = NULL;
+	if (get_module(THERMAL_SENSOR_MODULE_NAME, (module_info**)&sensor)
+			!= B_OK) {
+		sensor = NULL;
+		dprintf("mali: governor: no thermal sensor module, staying out"
+			" of the way\n");
+	}
+
+	// The ladder in increasing rate: GPLL/3 (198), GPLL/2 (297),
+	// NPLL/2 (500) and GPLL/1 (594).
+	static const uint32 ladder[] = { 0, 1, 3, 4 };
+	const uint32 ladderCount = sizeof(ladder) / sizeof(ladder[0]);
+
+	while (!cookie->governorQuit) {
+		snooze(1000000);
+		if (cookie->governorQuit || sensor == NULL)
+			continue;
+
+		int32 gpuTemp;
+		if (sensor->get_temperature(THERMAL_CHANNEL_GPU, &gpuTemp) != B_OK)
+			continue;
+		cookie->lastGpuTemp = gpuTemp;
+
+		// Never touch the clock while the domain is off.
+		if ((reg_read(cookie->pmu, PMU_PWRDN_ST) & PMU_PD_GPU) != 0)
+			continue;
+
+		// The current position is the highest ladder point at or below the
+		// programmed rate; a manual CPLL point sits between two steps and
+		// is pulled onto the ladder by the next decision.
+		const uint32 value = reg_read(cookie->cru, CRU_CLKSEL_CON(13));
+		const uint64 rate = gpu_clock_rate(cookie, (value >> 5) & 0x7,
+			(value & 0x1f) + 1);
+		uint32 position = 0;
+		for (uint32 i = 0; i < ladderCount; i++) {
+			const gpu_opp& opp = kGpuOpps[ladder[i]];
+			if (gpu_clock_rate(cookie, opp.mux, opp.divider) <= rate)
+				position = i;
+		}
+
+		// Thermal caps: 75 C caps at 297 MHz, 85 C at 198 MHz; the TSADC
+		// shutdown limit (95 C) is the hardware's own.
+		const uint32 maxPosition = gpuTemp >= 85000 ? 0
+			: gpuTemp >= 75000 ? 1 : ladderCount - 1;
+		const bigtime_t idle = system_time() - cookie->lastSubmit;
+		uint32 desired = position;
+		if (position > maxPosition)
+			desired = maxPosition;
+		else if (idle < 2000000 && position < maxPosition)
+			desired = position + 1;
+		else if (idle > 5000000 && position > 0)
+			desired = position - 1;
+
+		if (desired == position)
+			continue;
+
+		// Only change an idle GPU; a busy one is retried next second.
+		if (!wait_as_idle(cookie, 0, 100 * 1000))
+			continue;
+
+		mutex_lock(&cookie->lock);
+		select_gpu_opp(cookie, ladder[desired]);
+		mutex_unlock(&cookie->lock);
+	}
+
+	if (sensor != NULL)
+		put_module(THERMAL_SENSOR_MODULE_NAME);
+	return 0;
+}
+
+
+static void
+start_governor(mali_cookie* cookie)
+{
+	if (cookie->governorStarted)
+		return;
+	cookie->governorStarted = true;
+
+	cookie->governorThread = spawn_kernel_thread(governor_thread,
+		"mali governor", B_LOW_PRIORITY, cookie);
+	if (cookie->governorThread >= B_OK)
+		resume_thread(cookie->governorThread);
+	else
+		dprintf("mali: governor thread failed to start (%s)\n",
+			strerror(cookie->governorThread));
 }
 
 
@@ -1619,6 +1726,10 @@ static void
 uninit_driver(void* _cookie)
 {
 	mali_cookie* cookie = (mali_cookie*)_cookie;
+	if (cookie->governorStarted) {
+		cookie->governorQuit = true;
+		wait_for_thread(cookie->governorThread, NULL);
+	}
 	mutex_destroy(&cookie->lock);
 	if (cookie->tableArea >= B_OK)
 		delete_area(cookie->tableArea);
@@ -2226,6 +2337,8 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 	}
 
 	const status_t result = done ? B_OK : (error ? B_IO_ERROR : B_TIMED_OUT);
+	if (done)
+		cookie->lastSubmit = system_time();
 	args.fence = create_fence(client, result);
 	args.status = status;
 	args.reserved = 0;
@@ -2360,6 +2473,16 @@ execute_command(mali_cookie* cookie, char* command)
 		run_off(cookie);
 	else if (strcmp(command, "clk") == 0)
 		report_gpu_clock(cookie);
+	else if (strcmp(command, "gov") == 0) {
+		say(cookie, "governor: %s, GPU %" B_PRId32 " mC, last submit %"
+			B_PRId64 " ms ago\n", cookie->governorStarted
+				? "running" : "not started", cookie->lastGpuTemp,
+			(system_time() - cookie->lastSubmit) / 1000);
+	} else if (strcmp(command, "busy") == 0) {
+		// Bring-up aid: act as if a submit just happened, so the up policy
+		// can be exercised without a GPU client.
+		cookie->lastSubmit = system_time();
+	}
 	else if (strncmp(command, "clk", 3) == 0
 			&& command[3] >= '0' && command[3] <= '9') {
 		uint32 index = 0;
