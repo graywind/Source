@@ -245,19 +245,22 @@ RkI2c::InitDriverInt(device_node* node)
 			spin(10);
 			cruRegs[0x438 / 4] = (1u << 13) << 16;
 
-			// SCLK_I2C4_PMU: PPLL (676 MHz nominal) divided by 3 gives
-			// 225.3 MHz; CLKSEL_CON(3) bits 6:0 hold divider - 1.
-			pmu[0x08c / 4] = (0x7fu << 16) | 2u;
-			clockRate = 676000000 / 3;
+			// SCLK_I2C4_PMU: the RK3399 rounds the requested 200 MHz up
+			// to PPLL (676 MHz) divided by 4 = 169 MHz; CLKSEL_CON(3)
+			// bits 6:0 hold divider - 1, so the field is 3. The value is
+			// the one observed on the working Debian install (hw-behavior
+			// targets/pinebook-pro/battery-charger.md).
+			pmu[0x08c / 4] = (0x7fu << 16) | 3u;
+			clockRate = 676000000 / 4;
 
-			// Pin mux: i2c4 SCL/SDA are GPIO1 11/12, function 1, in the
-			// PMUGRF. The PMU banks' IOMUX offsets accumulate from
-			// pmu_mux_offset 0 in 8-byte group steps (4-bit fields, L/H
-			// registers 4 bytes apart), so bank 1 group B is at 0x28
-			// (pins 8-11) and 0x2c (pins 12-15); 0xa8/0xac are the
-			// drive-strength registers.
-			grf[0x028 / 4] = (0xfu << (12 + 16)) | (1u << 12);
-			grf[0x02c / 4] = (0xfu << 16) | 1u;
+			// Pin mux: i2c4 SCL/SDA are GPIO1 11/12, function 1. The
+			// RK3399 PMUGRF uses one 32-bit register per eight pins with
+			// two bits per pin, so bank 1 group B (pins 8-15) is the
+			// single register at 0xff320014; pin 11 sits in bits 6:7 and
+			// pin 12 in bits 8:9. The observed working value was
+			// 0x816a (pins 11 and 12 both function 1); the high 16 bits
+			// are the write mask.
+			grf[0x014 / 4] = (0x3c0u << 16) | 0x140u;
 
 			dprintf("rk_i2c: i2c4 bus brought up (PMUCRU gates, CRU reset,"
 				" PPLL/3, GPIO1 11/12 mux)\n");
