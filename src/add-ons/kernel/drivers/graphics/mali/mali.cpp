@@ -17,6 +17,8 @@
  *	cat /dev/gpu/mali
  *
  * Commands: "on" powers the domain and clocks and reads the identity;
+ * "clk" reports the GPU clock from the selected PLL's registers and
+ * "clk<N>" selects operating point N of the verified table;
  * "p1" additionally runs the reset, applies the revision quirks and powers the
  * units; "off" restores the CRU gate and PMU state saved before the first
  * power-up. The domain and clocks are left on after "on"/"p1" for the next
@@ -188,6 +190,12 @@ struct mali_job_header {
 // CRU registers (main CRU, not PMUCRU).
 #define CRU_CLKSEL_CON(n)		(0x100 + (n) * 4)
 #define CRU_CLKGATE_CON(n)		(0x300 + (n) * 4)
+
+// PLL blocks inside the CRU; CON0..CON3 sit at base + 0x00..0x0c. The GPU
+// mux selects among { PPLL, CPLL, GPLL, NPLL, UPLL }.
+#define CRU_PLL_CPLL			0x60
+#define CRU_PLL_GPLL			0x80
+#define CRU_PLL_NPLL			0xa0
 
 #define CRU_GPU_PRE_GATE		(1u << 0)		// CLKGATE_CON(13)
 #define CRU_GPU_GATES			((1u << 8) | (1u << 10) | (1u << 11))
@@ -567,6 +575,130 @@ save_state(mali_cookie* cookie)
 }
 
 
+static void
+set_gpu_clock(mali_cookie* cookie, uint32 mux, uint32 divider)
+{
+	// bits 7:5 select the parent, bits 4:0 are divider - 1
+	uint32 value = (mux << 5) | (divider - 1);
+	reg_write(cookie->cru, CRU_CLKSEL_CON(13), value | (0xffu << 16));
+	snooze(1000);
+}
+
+
+// Candidate operating points. The rate is not implied by the parent name:
+// the firmware programs CPLL for its own needs (384 MHz on this board, not
+// the 800 MHz a running Linux later uses), so every rate is computed from
+// the PLL's own registers at selection time. The GPU OPP table needs 825 mV
+// up to 400 MHz; the 500 MHz and higher points need the voltage raised with
+// the clock, which this driver does not do yet, so selections above 400 MHz
+// are refused.
+static const struct gpu_opp {
+	uint32		mux;
+	uint32		divider;
+} kGpuOpps[] = {
+	{ 2, 3 },	// GPLL/3 = 198 MHz
+	{ 2, 2 },	// GPLL/2 = 297 MHz (default)
+	{ 1, 2 },	// CPLL/2 (firmware-dependent)
+	{ 3, 2 },	// NPLL/2 (firmware-dependent)
+};
+#define kGpuDefaultOpp 1
+#define kGpuOppCount (sizeof(kGpuOpps) / sizeof(kGpuOpps[0]))
+
+#define kGpuSafeMinHz	100000000ull
+#define kGpuSafeMaxHz	400000000ull
+
+
+// The PLL output rate from its CON0..CON3 registers: integer mode uses
+// fref/refdiv*fbdiv, fractional mode adds fref*fracdiv >> 24; postdiv1 and
+// postdiv2 divide the VCO. Facts from NetBSD's rk3399_cru.c (BSD-2).
+static uint64
+gpu_pll_rate(mali_cookie* cookie, uint32 base)
+{
+	const uint32 con0 = reg_read(cookie->cru, base + 0x00);
+	const uint32 con1 = reg_read(cookie->cru, base + 0x04);
+	const uint32 con2 = reg_read(cookie->cru, base + 0x08);
+	const uint32 con3 = reg_read(cookie->cru, base + 0x0c);
+
+	const uint32 fbdiv = con0 & 0xfff;
+	const uint32 postdiv1 = (con1 >> 8) & 0x7;
+	const uint32 postdiv2 = (con1 >> 12) & 0x7;
+	const uint32 refdiv = con1 & 0x3f;
+	const uint32 fracdiv = con2 & 0xffffff;
+	if (fbdiv == 0 || refdiv == 0 || postdiv1 == 0 || postdiv2 == 0)
+		return 0;
+
+	uint64 vco = (uint64)(24000000 / refdiv) * fbdiv;
+	if ((con3 & (1u << 3)) == 0)	// fractional mode
+		vco += ((uint64)24000000 * fracdiv) >> 24;
+	return vco / postdiv1 / postdiv2;
+}
+
+
+// Report the parent, divider and rate the GPU clock is actually programmed
+// to, computed from the selected PLL's own registers rather than assumed.
+static void
+report_gpu_clock(mali_cookie* cookie)
+{
+	const uint32 value = reg_read(cookie->cru, CRU_CLKSEL_CON(13));
+	const uint32 mux = (value >> 5) & 0x7;
+	const uint32 divider = (value & 0x1f) + 1;
+	static const struct { uint32 base; const char* name; } parents[] = {
+		{ 0, "PPLL" }, { CRU_PLL_CPLL, "CPLL" }, { CRU_PLL_GPLL, "GPLL" },
+		{ CRU_PLL_NPLL, "NPLL" }, { 0, "UPLL" }
+	};
+	const char* name = mux < 5 ? parents[mux].name : "?";
+	uint64 pll = 0;
+	if (mux == 1)
+		pll = gpu_pll_rate(cookie, CRU_PLL_CPLL);
+	else if (mux == 2)
+		pll = gpu_pll_rate(cookie, CRU_PLL_GPLL);
+	else if (mux == 3)
+		pll = gpu_pll_rate(cookie, CRU_PLL_NPLL);
+
+	say(cookie, "clock: %s/%u = %" B_PRIu64 " MHz (CLKSEL_CON(13) %#08"
+		B_PRIx32 ")\n", name, divider, pll / divider / 1000000, value);
+}
+
+
+static uint64
+gpu_clock_rate(mali_cookie* cookie, uint32 mux, uint32 divider)
+{
+	const uint32 base = mux == 1 ? CRU_PLL_CPLL
+		: mux == 2 ? CRU_PLL_GPLL
+		: mux == 3 ? CRU_PLL_NPLL : 0;
+	if (base == 0)
+		return 0;
+	return gpu_pll_rate(cookie, base) / divider;
+}
+
+
+static bool
+select_gpu_opp(mali_cookie* cookie, uint32 index)
+{
+	if (index >= kGpuOppCount) {
+		say(cookie, "clock: no operating point %" B_PRIu32 "\n", index);
+		return false;
+	}
+
+	const gpu_opp& opp = kGpuOpps[index];
+	const uint64 rate = gpu_clock_rate(cookie, opp.mux, opp.divider);
+	if (rate < kGpuSafeMinHz || rate > kGpuSafeMaxHz) {
+		say(cookie, "clock: point %" B_PRIu32 " is %" B_PRIu64 " MHz,"
+			" outside the %" B_PRIu64 "-400 MHz default-voltage band\n",
+			index, rate / 1000000, kGpuSafeMinHz / 1000000);
+		return false;
+	}
+
+	set_gpu_clock(cookie, opp.mux, opp.divider);
+	say(cookie, "clock: %" B_PRIu64 " MHz selected (mux %" B_PRIu32
+		" div %" B_PRIu32 ", CLKSEL_CON(13) %#08" B_PRIx32
+		" GPU_ID %#08" B_PRIx32 ")\n", rate / 1000000, opp.mux,
+		opp.divider, reg_read(cookie->cru, CRU_CLKSEL_CON(13)),
+		reg_read(cookie->gpu, GPU_ID));
+	return reg_read(cookie->gpu, GPU_ID) == MALI_GPU_ID;
+}
+
+
 // The clock and the domain have to be up before any GPU register is touched;
 // register accesses to an unclocked block can stall the bus.
 static bool
@@ -590,20 +722,16 @@ power_on(mali_cookie* cookie)
 
 	// The firmware leaves aclk_gpu_pre muxed to the NPLL, which it has not
 	// brought up as the GPU clock, so the GPU runs at a reference-slow rate.
-	// Select the GPLL divided by two instead: the GPLL is always programmed
-	// (594 MHz), and 297 MHz is an operating point the default GPU voltage
-	// supports.
+	// Select the default operating point (GPLL/2 = 297 MHz) instead: the
+	// GPLL is always programmed, and 297 MHz is an operating point the
+	// default GPU voltage supports.
 	//
 	// Register facts: CLKSEL_CON(13) holds the mux in bits [7:5] with the
 	// parents { PPLL, CPLL, GPLL, NPLL } and the divider in bits [4:0]
 	// (divider = field + 1); CRU writes use the high 16 bits as the write
 	// mask. Verified against NetBSD's rk3399_cru.c (BSD-2) and the Linux
 	// clk-rk3399/clk-pll encodings ([GPL] behaviour facts, no code copied).
-	reg_write(cookie->cru, CRU_CLKSEL_CON(13),
-		((uint32)0xffu << 16) | (2u << 5) | 1u);
-	snooze(1000);
-	say(cookie, "clock: GPU on GPLL/2, CLKSEL_CON(13) %#08" B_PRIx32 "\n",
-		reg_read(cookie->cru, CRU_CLKSEL_CON(13)));
+	select_gpu_opp(cookie, kGpuDefaultOpp);
 
 	bool wasOff = (reg_read(cookie->pmu, PMU_PWRDN_ST) & PMU_PD_GPU) != 0;
 	say(cookie, "PMU: PWRDN_ST %#08" B_PRIx32 " (%s)\n",
@@ -624,15 +752,6 @@ power_on(mali_cookie* cookie)
 	// Give the domain time to settle before the first register access.
 	snooze(1000);
 	return true;
-}
-
-
-static void
-set_gpu_clock(mali_cookie* cookie, uint32 mux, uint32 divider)
-{
-	// bits 7:5 select the parent, bits 4:0 are divider - 1
-	uint32 value = (mux << 5) | (divider - 1);
-	reg_write(cookie->cru, CRU_CLKSEL_CON(13), value | (0xffu << 16));
 }
 
 
@@ -2056,7 +2175,15 @@ execute_command(mali_cookie* cookie, char* command)
 		run_fault(cookie);
 	else if (strcmp(command, "off") == 0)
 		run_off(cookie);
-	else {
+	else if (strcmp(command, "clk") == 0)
+		report_gpu_clock(cookie);
+	else if (strncmp(command, "clk", 3) == 0
+			&& command[3] >= '0' && command[3] <= '9') {
+		uint32 index = 0;
+		for (const char* p = command + 3; *p >= '0' && *p <= '9'; p++)
+			index = index * 10 + (*p - '0');
+		select_gpu_opp(cookie, index);
+	} else {
 		cookie->reportLength = 0;
 		say(cookie, "unknown command '%s'; use on, p1, mmu, job, fault"
 			" or off\n", command);
