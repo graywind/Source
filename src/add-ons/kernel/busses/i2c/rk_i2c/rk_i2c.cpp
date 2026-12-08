@@ -210,6 +210,68 @@ RkI2c::InitDriverInt(device_node* node)
 		// shortcut: the RK3399 device tree assigns 200 MHz to SCLK_I2C0;
 		// replace with the real rate once a Rockchip clock driver exists.
 
+	// The Pinebook Pro's U-Boot does not configure i2c4 (the battery gauge's
+	// bus at 0xff3d0000): its PMU clock gates, divider, reset and the GPIO1
+	// pins are left unset, so every transfer times out. Bring it up here
+	// with the RK3399 PMUCRU/PMUGRF register facts. The PMUCRU uses its own
+	// offsets (CLKSEL 0x80, CLKGATE 0x100, SOFTRST 0x110), not the CRU's.
+	if (regs == 0xff3d0000) {
+		void* pmucru = NULL;
+		void* pmugrf = NULL;
+		void* cru = NULL;
+		area_id pmucruArea = map_physical_memory("rk_i2c PMUCRU",
+			0xff750000ull, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &pmucru);
+		area_id pmugrfArea = map_physical_memory("rk_i2c PMUGRF",
+			0xff320000ull, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &pmugrf);
+		area_id cruArea = map_physical_memory("rk_i2c CRU",
+			0xff760000ull, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &cru);
+		if (pmucruArea >= B_OK && pmugrfArea >= B_OK && cruArea >= B_OK) {
+			volatile uint32* pmu = (volatile uint32*)pmucru;
+			volatile uint32* grf = (volatile uint32*)pmugrf;
+			volatile uint32* cruRegs = (volatile uint32*)cru;
+
+			// Open the SCLK (CLKGATE_CON(0) bit 10) and PCLK
+			// (CLKGATE_CON(1) bit 8) gates; 0 = running. These are
+			// PMUCRU clocks.
+			pmu[0x100 / 4] = (1u << 10) << 16;
+			pmu[0x104 / 4] = (1u << 8) << 16;
+
+			// Deassert SRST_I2C4 (reset ID 237): the reset lives in the
+			// main CRU (SOFTRST_CON(14)), not in the PMUCRU.
+			cruRegs[0x438 / 4] = ((1u << 13) << 16) | (1u << 13);
+			spin(10);
+			cruRegs[0x438 / 4] = (1u << 13) << 16;
+
+			// SCLK_I2C4_PMU: PPLL (676 MHz nominal) divided by 3 gives
+			// 225.3 MHz; CLKSEL_CON(3) bits 6:0 hold divider - 1.
+			pmu[0x08c / 4] = (0x7fu << 16) | 2u;
+			clockRate = 676000000 / 3;
+
+			// Pin mux: i2c4 SCL/SDA are GPIO1 11/12, function 1, in the
+			// PMUGRF. The PMU banks' IOMUX offsets accumulate from
+			// pmu_mux_offset 0 in 8-byte group steps (4-bit fields, L/H
+			// registers 4 bytes apart), so bank 1 group B is at 0x28
+			// (pins 8-11) and 0x2c (pins 12-15); 0xa8/0xac are the
+			// drive-strength registers.
+			grf[0x028 / 4] = (0xfu << (12 + 16)) | (1u << 12);
+			grf[0x02c / 4] = (0xfu << 16) | 1u;
+
+			dprintf("rk_i2c: i2c4 bus brought up (PMUCRU gates, CRU reset,"
+				" PPLL/3, GPIO1 11/12 mux)\n");
+		} else {
+			ERROR("i2c4: PMUCRU/PMUGRF mapping failed\n");
+		}
+		if (pmucruArea >= B_OK)
+			delete_area(pmucruArea);
+		if (pmugrfArea >= B_OK)
+			delete_area(pmugrfArea);
+		if (cruArea >= B_OK)
+			delete_area(cruArea);
+	}
+
 	uint32 div = 2;
 	while (clockRate > div * busSpeed * 8)
 		div++;
