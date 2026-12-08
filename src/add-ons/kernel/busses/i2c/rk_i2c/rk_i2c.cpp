@@ -199,6 +199,7 @@ RkI2c::InitDriverInt(device_node* node)
 		return fRegsArea.Get();
 	}
 
+	fBase = regs;
 	// The reference is kept for the child scan, put in UninitDriver().
 	fFdtNode = parent;
 
@@ -259,6 +260,7 @@ RkI2c::ScanBus()
 		{ NULL }
 	};
 
+	bool sawGauge = false;
 	device_node* child = NULL;
 	while (gDeviceManager->get_next_child_node(fFdtNode, attrs, &child)
 			== B_OK) {
@@ -293,11 +295,30 @@ RkI2c::ScanBus()
 			continue;
 		}
 
+		if (address == 0x62)
+			sawGauge = true;
+
 		char* cidList[1] = { NULL };
 		status_t result = gI2c->register_device(fBus, (i2c_addr)address,
 			(char*)compatible, cidList, NULL);
 		if (result != B_OK) {
 			ERROR("device %s at %#" B_PRIx32 ": %s\n", compatible, address,
+				strerror(result));
+		}
+	}
+
+	// The Pinebook Pro's U-Boot device tree does not describe the CW2015
+	// battery gauge (i2c4 at 0xff3d0000, address 0x62), so register it here.
+	// A boot-loader device-tree fixup can replace this board quirk later.
+	if (fBase == 0xff3d0000 && !sawGauge) {
+		char* cidList[1] = { NULL };
+		status_t result = gI2c->register_device(fBus, (i2c_addr)0x62,
+			(char*)"cellwise,cw2015", cidList, NULL);
+		if (result == B_OK) {
+			dprintf("rk_i2c: registered the CW2015 gauge at 0x62 (board"
+				" quirk)\n");
+		} else {
+			ERROR("rk_i2c: CW2015 gauge registration failed: %s\n",
 				strerror(result));
 		}
 	}

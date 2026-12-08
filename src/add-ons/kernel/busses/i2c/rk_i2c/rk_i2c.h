@@ -56,6 +56,7 @@ private:
 
 	AreaDeleter fRegsArea;
 	volatile uint8* fRegs{};
+	phys_addr_t fBase{};
 	device_node* fFdtNode{};
 	i2c_bus fBus{};
 };
