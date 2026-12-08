@@ -357,6 +357,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 	rk3399_tsadc@arm64
 	cw2015@arm64
 	pwm_backlight@arm64
+	syr828@arm64
 ] ;
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures

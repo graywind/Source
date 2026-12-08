@@ -15,4 +15,5 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power pwm_backlight ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power rk3399_tsadc ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power rk808 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power sony_snc ;
+SubInclude HAIKU_TOP src add-ons kernel drivers power syr828 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power thinkpad_hkey ;

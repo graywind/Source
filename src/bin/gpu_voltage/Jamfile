@@ -1,0 +1,7 @@
+SubDir HAIKU_TOP src bin gpu_voltage ;
+
+UsePrivateHeaders drivers ;
+
+Application <bin>gpu_voltage :
+	gpu_voltage.c
+	;
