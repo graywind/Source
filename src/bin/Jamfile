@@ -250,6 +250,7 @@ SubInclude HAIKU_TOP src bin addattr ;
 SubInclude HAIKU_TOP src bin backlight ;
 SubInclude HAIKU_TOP src bin battery ;
 SubInclude HAIKU_TOP src bin gpu_voltage ;
+SubInclude HAIKU_TOP src bin network_time_sync ;
 SubInclude HAIKU_TOP src bin bfs_tools ;
 SubInclude HAIKU_TOP src bin cddb_lookup ;
 SubInclude HAIKU_TOP src bin consoled ;

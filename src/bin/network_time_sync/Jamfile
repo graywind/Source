@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src bin network_time_sync ;
+
+Application <bin>network_time_sync :
+	network_time_sync.cpp
+	: be network
+	;
