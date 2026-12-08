@@ -263,7 +263,7 @@ RkI2c::InitDriverInt(device_node* node)
 			grf[0x014 / 4] = (0x3c0u << 16) | 0x140u;
 
 			dprintf("rk_i2c: i2c4 bus brought up (PMUCRU gates, CRU reset,"
-				" PPLL/3, GPIO1 11/12 mux)\n");
+				" PPLL/4, GPIO1 11/12 mux)\n");
 		} else {
 			ERROR("i2c4: PMUCRU/PMUGRF mapping failed\n");
 		}
