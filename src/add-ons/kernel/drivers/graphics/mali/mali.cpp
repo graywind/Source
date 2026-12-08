@@ -36,6 +36,7 @@
 #include <string.h>
 
 #include <bus/FDT.h>
+#include <i2c.h>
 #include <KernelExport.h>
 #include <OS.h>
 #include <device_manager.h>
@@ -225,6 +226,11 @@ struct mali_cookie {
 	area_id				cruArea;
 	area_id				pmuArea;
 	device_node*		node;
+
+	// The vdd_gpu regulator (SYR828 at i2c0 0x41), resolved lazily on the
+	// first clock change through the device manager.
+	i2c_device_interface*	regulator;
+	i2c_device		regulatorCookie;
 
 	bool				saved;
 	uint32				clksel13;
@@ -588,10 +594,10 @@ set_gpu_clock(mali_cookie* cookie, uint32 mux, uint32 divider)
 // Candidate operating points. The rate is not implied by the parent name:
 // the firmware programs CPLL for its own needs (384 MHz on this board, not
 // the 800 MHz a running Linux later uses), so every rate is computed from
-// the PLL's own registers at selection time. The GPU OPP table needs 825 mV
-// up to 400 MHz; the 500 MHz and higher points need the voltage raised with
-// the clock, which this driver does not do yet, so selections above 400 MHz
-// are refused.
+// the PLL's own registers at selection time. The required voltage comes from
+// the SoC's GPU OPP table: 825 mV up to 400 MHz, 875 mV at 500, 925 mV at
+// 594 and 1100 mV at 800; the driver raises the voltage before raising the
+// clock and lowers it only after the clock is down.
 static const struct gpu_opp {
 	uint32		mux;
 	uint32		divider;
@@ -600,12 +606,22 @@ static const struct gpu_opp {
 	{ 2, 2 },	// GPLL/2 = 297 MHz (default)
 	{ 1, 2 },	// CPLL/2 (firmware-dependent)
 	{ 3, 2 },	// NPLL/2 (firmware-dependent)
+	{ 2, 1 },	// GPLL/1 = 594 MHz
 };
 #define kGpuDefaultOpp 1
 #define kGpuOppCount (sizeof(kGpuOpps) / sizeof(kGpuOpps[0]))
 
 #define kGpuSafeMinHz	100000000ull
-#define kGpuSafeMaxHz	400000000ull
+#define kGpuSafeMaxHz	800000000ull
+
+#define SYR828_REG_VSEL0	0x00
+#define SYR828_NSEL_MASK	0x3f
+#define SYR828_VOLTAGE_BASE	712500
+#define SYR828_VOLTAGE_STEP	12500
+
+
+static uint64
+gpu_clock_rate(mali_cookie* cookie, uint32 mux, uint32 divider);
 
 
 // The PLL output rate from its CON0..CON3 registers: integer mode uses
@@ -634,6 +650,129 @@ gpu_pll_rate(mali_cookie* cookie, uint32 base)
 }
 
 
+// Find the i2c device node of the GPU regulator by depth-limited traversal
+// from the device manager root; the syr828 node lives under the i2c0
+// controller, several levels down.
+static device_node*
+find_regulator_node(device_node* parent, int depth)
+{
+	if (depth <= 0)
+		return NULL;
+
+	device_attr attrs[] = {
+		{ B_DEVICE_BUS, B_STRING_TYPE, { .string = "i2c" }},
+		{ ACPI_DEVICE_HID_ITEM, B_STRING_TYPE,
+			{ .string = "silergy,syr828" }},
+		{ NULL }
+	};
+	device_node* match = NULL;
+	if (sDeviceManager->get_next_child_node(parent, attrs, &match) == B_OK)
+		return match;
+
+	device_attr anyAttrs[] = { { NULL } };
+	device_node* child = NULL;
+	while (sDeviceManager->get_next_child_node(parent, anyAttrs, &child)
+			== B_OK) {
+		device_node* found = find_regulator_node(child, depth - 1);
+		if (found != NULL) {
+			sDeviceManager->put_node(child);
+			return found;
+		}
+	}
+	return NULL;
+}
+
+
+static status_t
+syr828_read8(mali_cookie* cookie, uint8 reg, uint8* value)
+{
+	status_t status = cookie->regulator->acquire_bus(cookie->regulatorCookie);
+	if (status != B_OK)
+		return status;
+	status = cookie->regulator->exec_command(cookie->regulatorCookie,
+		I2C_OP_READ_STOP, &reg, 1, value, 1);
+	cookie->regulator->release_bus(cookie->regulatorCookie);
+	return status;
+}
+
+
+static status_t
+gpu_voltage_read(mali_cookie* cookie, int32* microvolts)
+{
+	if (cookie->regulator == NULL) {
+		device_node* root = sDeviceManager->get_root_node();
+		device_node* node = root != NULL
+			? find_regulator_node(root, 8) : NULL;
+		if (root != NULL)
+			sDeviceManager->put_node(root);
+		if (node == NULL)
+			return B_ENTRY_NOT_FOUND;
+		status_t status = sDeviceManager->get_driver(node,
+			(driver_module_info**)&cookie->regulator,
+			(void**)&cookie->regulatorCookie);
+		sDeviceManager->put_node(node);
+		if (status != B_OK || cookie->regulator == NULL) {
+			cookie->regulator = NULL;
+			return status != B_OK ? status : B_ERROR;
+		}
+	}
+
+	uint8 value;
+	status_t status = syr828_read8(cookie, SYR828_REG_VSEL0, &value);
+	if (status != B_OK)
+		return status;
+	*microvolts = SYR828_VOLTAGE_BASE
+		+ (value & SYR828_NSEL_MASK) * SYR828_VOLTAGE_STEP;
+	return B_OK;
+}
+
+
+static status_t
+gpu_voltage_set(mali_cookie* cookie, int32 microvolts)
+{
+	uint8 value;
+	status_t status = syr828_read8(cookie, SYR828_REG_VSEL0, &value);
+	if (status != B_OK)
+		return status;
+
+	const uint32 nsel = (microvolts - SYR828_VOLTAGE_BASE)
+		/ SYR828_VOLTAGE_STEP;
+	uint8 command[2] = { SYR828_REG_VSEL0,
+		(uint8)((value & ~SYR828_NSEL_MASK) | nsel) };
+	status = cookie->regulator->acquire_bus(cookie->regulatorCookie);
+	if (status != B_OK)
+		return status;
+	status = cookie->regulator->exec_command(cookie->regulatorCookie,
+		I2C_OP_WRITE_STOP, command, sizeof(command), NULL, 0);
+	cookie->regulator->release_bus(cookie->regulatorCookie);
+	if (status != B_OK)
+		return status;
+
+	int32 readback;
+	status = gpu_voltage_read(cookie, &readback);
+	if (status != B_OK)
+		return status;
+	return readback == SYR828_VOLTAGE_BASE + (int32)nsel * SYR828_VOLTAGE_STEP
+		? B_OK : B_ERROR;
+}
+
+
+// The SoC's GPU OPP voltage for a rate; -1 above the table's top.
+static int32
+voltage_for_rate(uint64 hz)
+{
+	if (hz <= 400000000ull)
+		return 825000;
+	if (hz <= 500000000ull)
+		return 875000;
+	if (hz <= 594000000ull)
+		return 925000;
+	if (hz <= 800000000ull)
+		return 1100000;
+	return -1;
+}
+
+
 // Report the parent, divider and rate the GPU clock is actually programmed
 // to, computed from the selected PLL's own registers rather than assumed.
 static void
@@ -655,8 +794,11 @@ report_gpu_clock(mali_cookie* cookie)
 	else if (mux == 3)
 		pll = gpu_pll_rate(cookie, CRU_PLL_NPLL);
 
-	say(cookie, "clock: %s/%u = %" B_PRIu64 " MHz (CLKSEL_CON(13) %#08"
-		B_PRIx32 ")\n", name, divider, pll / divider / 1000000, value);
+	int32 microvolts = 0;
+	gpu_voltage_read(cookie, &microvolts);
+	say(cookie, "clock: %s/%u = %" B_PRIu64 " MHz, vdd_gpu %"
+		B_PRId32 " uV (CLKSEL_CON(13) %#08" B_PRIx32 ")\n", name, divider,
+		pll / divider / 1000000, microvolts, value);
 }
 
 
@@ -684,17 +826,58 @@ select_gpu_opp(mali_cookie* cookie, uint32 index)
 	const uint64 rate = gpu_clock_rate(cookie, opp.mux, opp.divider);
 	if (rate < kGpuSafeMinHz || rate > kGpuSafeMaxHz) {
 		say(cookie, "clock: point %" B_PRIu32 " is %" B_PRIu64 " MHz,"
-			" outside the %" B_PRIu64 "-400 MHz default-voltage band\n",
-			index, rate / 1000000, kGpuSafeMinHz / 1000000);
+			" outside the %" B_PRIu64 "-%s MHz band\n", index,
+			rate / 1000000, kGpuSafeMinHz / 1000000,
+			"800");
 		return false;
 	}
 
+	const int32 needed = voltage_for_rate(rate);
+	if (needed < 0) {
+		say(cookie, "clock: no OPP voltage for %" B_PRIu64 " MHz\n",
+			rate / 1000000);
+		return false;
+	}
+
+	int32 currentVoltage = 0;
+	status_t voltageStatus = gpu_voltage_read(cookie, &currentVoltage);
+	if (voltageStatus != B_OK && needed > 825000) {
+		say(cookie, "clock: no regulator access (%s), refusing %"
+			B_PRIu64 " MHz\n", strerror(voltageStatus), rate / 1000000);
+		return false;
+	}
+
+	const uint32 value = reg_read(cookie->cru, CRU_CLKSEL_CON(13));
+	const uint64 currentRate = gpu_clock_rate(cookie, (value >> 5) & 0x7,
+		(value & 0x1f) + 1);
+
+	// Raising: voltage first, then the clock. Lowering: clock first, then
+	// the voltage (a raise at the old voltage can be unstable; a voltage
+	// drop before the clock can brown out the GPU).
+	if (rate > currentRate && voltageStatus == B_OK
+			&& currentVoltage < needed) {
+		status_t status = gpu_voltage_set(cookie, needed);
+		if (status != B_OK) {
+			say(cookie, "clock: raising vdd_gpu to %" B_PRId32
+				" uV failed: %s\n", needed, strerror(status));
+			return false;
+		}
+	}
+
 	set_gpu_clock(cookie, opp.mux, opp.divider);
+
+	if (rate <= currentRate && voltageStatus == B_OK
+			&& currentVoltage > needed) {
+		status_t status = gpu_voltage_set(cookie, needed);
+		if (status != B_OK)
+			say(cookie, "clock: lowering vdd_gpu to %" B_PRId32
+				" uV failed: %s\n", needed, strerror(status));
+	}
+
 	say(cookie, "clock: %" B_PRIu64 " MHz selected (mux %" B_PRIu32
-		" div %" B_PRIu32 ", CLKSEL_CON(13) %#08" B_PRIx32
-		" GPU_ID %#08" B_PRIx32 ")\n", rate / 1000000, opp.mux,
-		opp.divider, reg_read(cookie->cru, CRU_CLKSEL_CON(13)),
-		reg_read(cookie->gpu, GPU_ID));
+		" div %" B_PRIu32 ", vdd_gpu %" B_PRId32 " uV, GPU_ID %#08"
+		B_PRIx32 ")\n", rate / 1000000, opp.mux, opp.divider,
+		needed, reg_read(cookie->gpu, GPU_ID));
 	return reg_read(cookie->gpu, GPU_ID) == MALI_GPU_ID;
 }
 
