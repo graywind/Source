@@ -89,6 +89,25 @@ rk808_write_register(rk808_device* device, uint8 reg, uint8 value)
 
 
 static status_t
+rk808_write_registers(rk808_device* device, uint8 reg, const uint8* values,
+	size_t count)
+{
+	if (count > RK808_RTC_TIME_BYTES)
+		return B_BAD_VALUE;
+
+	status_t status = device->i2c->acquire_bus(device->i2cCookie);
+	if (status != B_OK)
+		return status;
+	// The controller takes at most three command bytes; the register goes as
+	// the command and the values as the data phase of the same write.
+	status = device->i2c->exec_command(device->i2cCookie, I2C_OP_WRITE_STOP,
+		&reg, 1, (void*)values, count);
+	device->i2c->release_bus(device->i2cCookie);
+	return status;
+}
+
+
+static status_t
 rk808_read_registers(rk808_device* device, uint8 reg, uint8* values,
 	size_t count)
 {
@@ -109,6 +128,13 @@ rk808_bcd_to_bin(uint8 value)
 }
 
 
+static uint8
+rk808_bin_to_bcd(uint8 value)
+{
+	return ((value / 10) << 4) | (value % 10);
+}
+
+
 /*!	Days since 1970-01-01 for a proleptic Gregorian date (civil calendar
 	arithmetic; the standard days-from-civil identity).
 */
@@ -123,6 +149,25 @@ days_since_epoch(int year, int month, int day)
 	const unsigned dayOfEra = yearOfEra * 365 + yearOfEra / 4
 		- yearOfEra / 100 + dayOfYear;
 	return (int64)era * 146097 + (int64)dayOfEra - 719468;
+}
+
+
+/*!	The inverse of days_since_epoch (the civil-from-days identity).
+*/
+static void
+date_from_days(int64 days, int* year, int* month, int* day)
+{
+	days += 719468;
+	const int64 era = (days >= 0 ? days : days - 146096) / 146097;
+	const unsigned dayOfEra = (unsigned)(days - era * 146097);
+	const unsigned yearOfEra = (dayOfEra - dayOfEra / 1460
+		+ dayOfEra / 36524 - dayOfEra / 146096) / 365;
+	const unsigned dayOfYear = dayOfEra
+		- (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+	const unsigned monthPrime = (5 * dayOfYear + 2) / 153;
+	*day = dayOfYear - (153 * monthPrime + 2) / 5 + 1;
+	*month = monthPrime < 10 ? monthPrime + 3 : monthPrime - 9;
+	*year = (int)(yearOfEra + era * 400 + (*month <= 2 ? 1 : 0));
 }
 
 
@@ -198,6 +243,67 @@ rk808_read_rtc(rk808_device* device)
 }
 
 
+/*!	Store the current system time in the RTC so the clock survives power-off.
+	Only meaningful once the clock has been set (a 1970 time is not written);
+	the two-digit BCD year limits the range to 2020-2099.
+*/
+static void
+rk808_write_rtc(rk808_device* device)
+{
+	unsigned long now = real_time_clock();
+	if (now < 1700000000 || now > 4102444800UL)	// 2023-11 .. 2100-01-01
+		return;
+
+	const int64 days = now / 86400;
+	const uint32 secondsOfDay = (uint32)(now % 86400);
+	int year, month, day;
+	date_from_days(days, &year, &month, &day);
+	if (year < 2020 || year > 2099)
+		return;
+
+	uint8 regs[RK808_RTC_TIME_BYTES] = {
+		rk808_bin_to_bcd(secondsOfDay % 60),
+		rk808_bin_to_bcd((secondsOfDay / 60) % 60),
+		rk808_bin_to_bcd(secondsOfDay / 3600),
+		rk808_bin_to_bcd(day),
+		rk808_bin_to_bcd(month),
+		rk808_bin_to_bcd(year - 2000),
+		rk808_bin_to_bcd((days + 4) % 7)	// 1970-01-01 was a Thursday
+	};
+
+	uint8 ctrl;
+	status_t status = rk808_read_register(device, RK808_RTC_CTRL_REG, &ctrl);
+	if (status != B_OK) {
+		dprintf("rk808: RTC control read failed: %s\n", strerror(status));
+		return;
+	}
+
+	// Stop the counter while the registers are written, then restart it.
+	status = rk808_write_register(device, RK808_RTC_CTRL_REG,
+		ctrl | RK808_RTC_CTRL_STOP_RTC);
+	if (status == B_OK)
+		status = rk808_write_registers(device, RK808_RTC_TIME_REG, regs, sizeof(regs));
+	rk808_write_register(device, RK808_RTC_CTRL_REG, ctrl);
+
+	if (status != B_OK) {
+		dprintf("rk808: RTC write failed: %s\n", strerror(status));
+		return;
+	}
+
+	// A new time means the power-up flag no longer applies.
+	uint8 rtcStatus;
+	if (rk808_read_register(device, RK808_RTC_STATUS_REG, &rtcStatus) == B_OK
+			&& (rtcStatus & RK808_RTC_STATUS_POWER_UP) != 0) {
+		rk808_write_register(device, RK808_RTC_STATUS_REG,
+			rtcStatus & ~RK808_RTC_STATUS_POWER_UP);
+	}
+
+	dprintf("rk808: RTC %04d-%02d-%02d %02d:%02d:%02d UTC stored\n",
+		year, month, day, secondsOfDay / 3600, (secondsOfDay / 60) % 60,
+		secondsOfDay % 60);
+}
+
+
 /*!	Power-off handler: set DEV_OFF_RST so the PMIC drops the rails. The
 	write does not return if the board actually powers off; the caller falls
 	back to the platform path if this returns.
@@ -207,6 +313,10 @@ rk808_power_off(void* cookie)
 {
 	rk808_device* device = (rk808_device*)cookie;
 	uint8 value;
+
+	// The RTC is the only clock source on this board; save the system time
+	// before the rails drop.
+	rk808_write_rtc(device);
 
 	status_t status = rk808_read_register(device, RK808_DEVCTRL_REG, &value);
 	if (status != B_OK) {
