@@ -23,11 +23,8 @@
 #include <GL/gl.h>
 #include <InterfaceKit.h>
 #include <Resources.h>
-#include <stdio.h>
 
 #include "glob.h"
-
-#include "GLFunctions.h"
 
 
 struct material {
@@ -219,21 +216,15 @@ TriangleObject::TriangleObject(ObjectView* ov)
 		fTriangles(100, 100),
 		fQs(50, 50)
 {
-	printf("glteapot: loading model resources\n");
 	BResources *res = BApplication::AppResources();
-	if (res == NULL) {
-		printf("glteapot: no app resources\n");
+	if (res == NULL)
 		return;
-	}
 
 	size_t size = 0;
 	int32 *arrayOfPoints
 					= (int32*)res->LoadResource(B_RAW_TYPE, "points", &size);
-	if (arrayOfPoints == NULL) {
-		printf("glteapot: points resource missing\n");
+	if (arrayOfPoints == NULL)
 		return;
-	}
-	printf("glteapot: points %d bytes\n", (int)size);
 
 	float maxp = 0;
 	size_t numPt = size / sizeof(int32);

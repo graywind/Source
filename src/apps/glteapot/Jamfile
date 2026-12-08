@@ -3,9 +3,7 @@ UseBuildFeatureHeaders glu ;
 UseBuildFeatureHeaders mesa ;
 
 local sources =
-	EGLView.cpp
 	FPS.cpp
-	GLFunctions.cpp
 	GLObject.cpp
 	ObjectView.cpp
 	error.cpp

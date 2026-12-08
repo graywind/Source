@@ -13,21 +13,17 @@
 
 #include "TeapotWindow.h"
 
-#include <Application.h>
-
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "TeapotWindow"
 
 TeapotWindow::TeapotWindow(BRect rect, const char* name, window_type wt,
 	ulong something)
 	:
-	BWindow(rect, name, wt, something)
+	BDirectWindow(rect, name, wt, something)
 {
-	uint32 type = 0;
-	printf("glteapot: window base ok\n");
+	GLenum type = BGL_RGB | BGL_DEPTH | BGL_DOUBLE;
 
 	Lock();
-	printf("glteapot: window locked\n");
 	BRect bounds = Bounds();
 	bounds.bottom = bounds.top + 14;
 	BMenuBar* menuBar = new BMenuBar(bounds, "main menu");
@@ -46,12 +42,9 @@ TeapotWindow::TeapotWindow(BRect rect, const char* name, window_type wt,
 	AddChild(subView);
 
 	bounds = subView->Bounds();
-	printf("glteapot: creating object view\n");
 	fObjectView = new(std::nothrow) ObjectView(bounds, "objectView",
 		B_FOLLOW_ALL_SIDES, type);
-	printf("glteapot: object view created\n");
 	subView->AddChild(fObjectView);
-	printf("glteapot: object view attached\n");
 
 	BMenuItem*	item;
 	msg.AddInt32("num", 256);
@@ -243,6 +236,6 @@ TeapotWindow::MessageReceived(BMessage* msg)
 //	msg->PrintToStream();
 	switch (msg->what) {
 		default:
-			BWindow::MessageReceived(msg);
+			BDirectWindow::MessageReceived(msg);
 	}
 }
