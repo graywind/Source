@@ -48,7 +48,7 @@ enum {
 	kPwmEnableConf		= kPwmCtrlEnable | kPwmCtrlContinuous,
 
 	kPmuCruBase			= 0xff750000,
-	kPmuCruGate1		= 0x0304,	// PMUCRU CLKGATE_CON(1)
+	kPmuCruGate1		= 0x0104,	// PMUCRU CLKGATE_CON(1) (PMUCRU uses 0x100 base)
 	kPmuCruPclkRkPwm	= 1 << 10,	// PCLK_RKPWM_PMU gate, 0 = running
 };
 
