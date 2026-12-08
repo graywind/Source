@@ -20,6 +20,8 @@
 #include <i2c.h>
 #include <KernelExport.h>
 
+#include <AutoDeleterOS.h>
+
 #include <battery.h>
 
 #include <new>
@@ -36,11 +38,23 @@
 #define CW2015_REG_VCELL	0x02
 #define CW2015_REG_SOC		0x04
 
+// DC_DET is GPIO4_D0 (0xff790000, pin 24, active low) per the firmware DT's
+// gpio-charger node; the signal says a 5 V input (barrel jack or USB-C
+// charger) is present. The input-level register moved between the two GPIO
+// controller revisions (detected with the version register).
+#define CW2015_GPIO_BASE	0xff790000
+#define CW2015_GPIO_VER_ID	0x0078
+#define CW2015_GPIO_EXT_V1	0x0050
+#define CW2015_GPIO_EXT_V2	0x0070
+#define CW2015_DC_DET_PIN	24
+
 
 struct cw2015_device {
 	device_node*		node;
 	i2c_device_interface*	i2c;
 	i2c_device		i2cCookie;
+	volatile uint8*		gpio;		// GPIO4, for DC_DET
+	AreaDeleter		gpioArea;
 };
 
 
@@ -57,6 +71,13 @@ cw2015_read(cw2015_device* device, uint8 reg, uint8* data, size_t length)
 		&reg, 1, data, length);
 	device->i2c->release_bus(device->i2cCookie);
 	return status;
+}
+
+
+static uint32
+cw2015_read32(volatile uint8* base, uint32 offset)
+{
+	return *(volatile uint32*)(base + offset);
 }
 
 
@@ -87,6 +108,15 @@ cw2015_read_info(cw2015_device* device, battery_info* info)
 	info->raw = cellRaw;
 	info->millivolts = cellRaw * 312 / 1024;
 	info->percent = socRaw[0];
+	info->flags = 0;
+	if (device->gpio != NULL) {
+		const uint32 extPort = cw2015_read32(device->gpio,
+			CW2015_GPIO_VER_ID) == 0
+			? CW2015_GPIO_EXT_V1 : CW2015_GPIO_EXT_V2;
+		if (((cw2015_read32(device->gpio, extPort) >> CW2015_DC_DET_PIN)
+				& 1) == 0)
+			info->flags |= BATTERY_FLAG_DC_PRESENT;
+	}
 	return B_OK;
 }
 
@@ -102,8 +132,9 @@ cw2015_probe(cw2015_device* device)
 	}
 
 	dprintf("cw2015: attached, version %#04x, %" B_PRIu32 " mV, %"
-		B_PRIu32 "%% (raw %#06" B_PRIx32 ")\n", info.version,
-		info.millivolts, info.percent, info.raw);
+		B_PRIu32 "%% (raw %#06" B_PRIx32 "), DC %s\n", info.version,
+		info.millivolts, info.percent, info.raw,
+		(info.flags & BATTERY_FLAG_DC_PRESENT) != 0 ? "present" : "absent");
 }
 
 
@@ -247,6 +278,16 @@ cw2015_init_driver(device_node* node, void** _cookie)
 	if (device->i2c == NULL) {
 		delete device;
 		return B_ERROR;
+	}
+
+	device->gpio = NULL;
+	device->gpioArea.SetTo(map_physical_memory("GPIO4 registers",
+		CW2015_GPIO_BASE, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA, (void**)&device->gpio));
+	if (!device->gpioArea.IsSet()) {
+		dprintf("cw2015: mapping GPIO4 failed, DC state unavailable: %s\n",
+			strerror(device->gpioArea.Get()));
+		device->gpio = NULL;
 	}
 
 	cw2015_probe(device);

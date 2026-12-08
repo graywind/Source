@@ -32,8 +32,10 @@ main(int argc, char** argv)
 	}
 
 	printf("Battery: %" B_PRIu32 " mV, %" B_PRIu32 "%% (gauge %#04"
-		B_PRIx32 ", raw %#06" B_PRIx32 ")\n", info.millivolts,
-		info.percent, info.version, info.raw);
+		B_PRIx32 ", raw %#06" B_PRIx32 "), %s\n", info.millivolts,
+		info.percent, info.version, info.raw,
+		(info.flags & BATTERY_FLAG_DC_PRESENT) != 0
+			? "on DC" : "on battery");
 	close(fd);
 	return 0;
 }

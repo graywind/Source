@@ -18,7 +18,12 @@ typedef struct battery_info {
 	uint32	millivolts;		// cell voltage
 	uint32	percent;		// state of charge, 0..100
 	uint32	raw;			// raw voltage ADC word
+	uint32	flags;			// BATTERY_FLAG_*
 } battery_info;
+
+// A 5 V input is present (the Pinebook's DC_DET, active low; the device tree
+// notes it is also asserted by a USB-C charger).
+#define BATTERY_FLAG_DC_PRESENT	0x01
 
 #define BATTERY_IOCTL_GET_INFO	'batg'
 
