@@ -354,6 +354,9 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 	}@ # x86,x86_64
 	jh7110_thermal@riscv64
 	rk808@arm64
+	rk3399_tsadc@arm64
+	cw2015@arm64
+	pwm_backlight@arm64
 ] ;
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures

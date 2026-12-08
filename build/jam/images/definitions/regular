@@ -8,6 +8,7 @@ SEARCH on [ FGristFiles userguide quicktour welcome ]
 SYSTEM_BIN += userguide quicktour welcome ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
+	<bin>backlight
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
