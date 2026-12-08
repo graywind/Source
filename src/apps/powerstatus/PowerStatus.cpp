@@ -21,6 +21,7 @@
 
 #include "ACPIDriverInterface.h"
 #include "APMDriverInterface.h"
+#include "DeviceDriverInterface.h"
 #include "PowerStatusWindow.h"
 
 
@@ -105,7 +106,8 @@ PowerStatus::ReadyToRun()
 	bool isDeskbarRunning = true;
 
 	if (ACPIDriverInterface().Connect() != B_OK) {
-		if (APMDriverInterface().Connect() != B_OK) {
+		if (APMDriverInterface().Connect() != B_OK
+				&& DeviceDriverInterface().Connect() != B_OK) {
 			BString text(B_TRANSLATE("No supported battery detected. %appname% "
 				"cannot be used on your system."));
 			text.ReplaceFirst("%appname%", B_TRANSLATE_SYSTEM_NAME("PowerStatus"));

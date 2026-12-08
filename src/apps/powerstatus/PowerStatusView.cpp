@@ -45,6 +45,7 @@
 
 #include "ACPIDriverInterface.h"
 #include "APMDriverInterface.h"
+#include "DeviceDriverInterface.h"
 #include "ChargeLimit.h"
 #include "ExtendedInfoWindow.h"
 #include "PowerStatus.h"
@@ -961,8 +962,12 @@ PowerStatusReplicant::_Init()
 		delete fDriverInterface;
 		fDriverInterface = new APMDriverInterface;
 		if (fDriverInterface->Connect() != B_OK) {
-			fprintf(stderr, "No power interface found.\n");
-			_Quit();
+			delete fDriverInterface;
+			fDriverInterface = new DeviceDriverInterface;
+			if (fDriverInterface->Connect() != B_OK) {
+				fprintf(stderr, "No power interface found.\n");
+				_Quit();
+			}
 		}
 	}
 
