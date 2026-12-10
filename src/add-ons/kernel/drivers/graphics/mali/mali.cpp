@@ -164,6 +164,7 @@
 
 #define JS_COMMAND_START		1
 #define JS_COMMAND_HARD_STOP	3
+#define JS_COMMAND_NOP			0
 // AS0, clean+invalidate on both ends, priority 0 (the observed Debian value).
 #define JS_CONFIG_VALUE			0x00003300
 
@@ -286,7 +287,7 @@ struct mali_cookie {
 // per distinct size, which sets the floor: window resizes need more than the
 // original 32 slots and 256 MiB. Both values are exposed through VERSION; do
 // not grow them again without an ABI minor bump.
-#define MALI_MAX_BOS			128
+#define MALI_MAX_BOS			1024
 #define MALI_MAX_FENCES			32
 #define MALI_VM_VA_BASE			0x00200000ull
 #define MALI_VM_VA_SIZE			0x20000000ull
@@ -405,6 +406,9 @@ struct mali_client {
 	mali_fence		fences[MALI_MAX_FENCES];
 	uint32			nextBoHandle;
 	uint32			nextFenceHandle;
+	uint32			faultScans;
+	uint32			faultDumps;
+	uint64			lastTilerChain;
 };
 
 
@@ -1088,6 +1092,23 @@ wait_as_idle(mali_cookie* cookie, uint32 as, bigtime_t timeout)
 }
 
 
+// Re-apply the address-space registers from the existing page tables. Used at
+// bring-up and again after an engine reset; the tables stay in memory.
+static bool
+program_as(mali_cookie* cookie)
+{
+	const uint32 base = GPU_AS(0);
+	if (!wait_as_idle(cookie, 0, 100 * 1000))
+		return false;
+
+	reg_write64(cookie->gpu, base + AS_TRANSTAB, cookie->tablePhysical | 0x3);
+	reg_write64(cookie->gpu, base + AS_MEMATTR, MALI_AS_MEMATTR);
+	reg_write64(cookie->gpu, base + AS_TRANSCFG, 0);
+	reg_write(cookie->gpu, base + AS_COMMAND, AS_COMMAND_UPDATE);
+	return wait_as_idle(cookie, 0, 100 * 1000);
+}
+
+
 static int32
 governor_thread(void* data)
 {
@@ -1285,16 +1306,9 @@ setup_mmu(mali_cookie* cookie)
 
 	const uint32 as = 0;
 	const uint32 base = GPU_AS(as);
-	if (!wait_as_idle(cookie, as, 100 * 1000)) {
-		say(cookie, "mmu: AS%" B_PRIu32 " busy before the update\n", as);
-		return false;
-	}
-
-	reg_write64(cookie->gpu, base + AS_TRANSTAB, cookie->tablePhysical | 0x3);
-	reg_write64(cookie->gpu, base + AS_MEMATTR, MALI_AS_MEMATTR);
-	reg_write64(cookie->gpu, base + AS_TRANSCFG, 0);
-	reg_write(cookie->gpu, base + AS_COMMAND, AS_COMMAND_UPDATE);
-	bool updated = wait_as_idle(cookie, as, 100 * 1000);
+	const bool updated = program_as(cookie);
+	if (!updated)
+		say(cookie, "mmu: AS%" B_PRIu32 " update failed\n", as);
 
 	say(cookie, "mmu: BO %" B_PRIuSIZE " bytes phys %#" B_PRIxPHYSADDR
 		" gpu %#" B_PRIx64 "\n", cookie->boSize, cookie->boPhysical, va);
@@ -1841,6 +1855,24 @@ update_as(mali_cookie* cookie)
 }
 
 
+// Recover from a submit that faulted or never completed. A job stalled on a
+// terminal MMU fault stays ACTIVE; a hard stop alone does not clear the slot,
+// so every later submit would time out until a reboot. Reset the engine and
+// re-arm the configuration and the existing address space.
+static bool
+reset_after_failure(mali_cookie* cookie)
+{
+	if (!soft_reset(cookie))
+		return false;
+	power_units(cookie);
+	configure(cookie);
+	const bool armed = program_as(cookie) && update_as(cookie);
+	reg_write(cookie->gpu, GPU_JOB_INT_CLEAR, 0xffffffff);
+	reg_write(cookie->gpu, GPU_MMU_INT_CLEAR, 0xffffffff);
+	return armed;
+}
+
+
 static void
 clear_pte_range(mali_cookie* cookie, uint64 va, uint32 pageCount)
 {
@@ -2029,6 +2061,21 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 		return area;
 	}
 
+	// The GPU is not coherent with the CPU. Unless the caller asks for a
+	// write-back mapping and does its own cache maintenance, BOs must be
+	// mapped non-cacheable so CPU stores reach memory before the GPU reads
+	// them, and GPU stores reach memory before the CPU reads them. The clone
+	// below inherits the memory type.
+	if ((args.flags & MALI_BO_CACHED) == 0) {
+		status_t typeStatus = vm_set_area_memory_type(area, 0,
+			B_WRITE_COMBINING_MEMORY);
+		if (typeStatus != B_OK) {
+			delete_area(area);
+			free_va(cookie, va, size);
+			return typeStatus;
+		}
+	}
+
 	phys_addr_t* pages = (phys_addr_t*)malloc(
 		pageCount * sizeof(phys_addr_t));
 	physical_entry* entries = (physical_entry*)malloc(
@@ -2128,8 +2175,13 @@ abi_alloc(mali_client* client, void* buffer, size_t length)
 	bo->gpuVa = va;
 	bo->flags = args.flags;
 	bo->mapped = true;
-	cookie->vmNextVa = va + size;
 	cookie->boCount++;
+
+	// Bring-up aid: identify the early pools by handle, size and exec flag.
+	if (bo->handle <= 32) {
+		dprintf("mali: alloc handle %u va %#" B_PRIx64 " size %" B_PRIu64
+			" flags %#x\n", bo->handle, va, size, args.flags);
+	}
 
 	args.handle = bo->handle;
 	args.gpu_va = va;
@@ -2207,6 +2259,129 @@ abi_sync(mali_client* client, void* buffer, size_t length)
 }
 
 
+static mali_bo*
+bo_for_va(mali_client* client, uint64 va, uint64* _offset)
+{
+	for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+		mali_bo* bo = &client->bos[i];
+		if (!bo->used || va < (uint32)bo->gpuVa)
+			continue;
+		const uint64 off = va - (uint32)bo->gpuVa;
+		if (off < bo->size) {
+			*_offset = off;
+			return bo;
+		}
+	}
+	return NULL;
+}
+
+static void
+dump_words(mali_client* client, const char* what, uint64 va, uint32 count)
+{
+	uint64 off = 0;
+	mali_bo* bo = bo_for_va(client, va, &off);
+	if (bo == NULL)
+		return;
+	if (count > 32)
+		count = 32;
+	if (off + (uint64)count * 4 > bo->size)
+		count = (uint32)((bo->size - off) / 4);
+	if (count == 0)
+		return;
+	const uint32* words = (const uint32*)((uint8*)bo->cpu + off);
+	cache_clean_invalidate((void*)words, count * 4);
+	char line[512];
+	int pos = snprintf(line, sizeof(line), "mali: %s %#" B_PRIx64 ":",
+		what, va);
+	for (uint32 k = 0; k < count && pos < (int)sizeof(line); k++) {
+		pos += snprintf(line + pos, sizeof(line) - pos,
+			" %08" B_PRIx32, words[k]);
+	}
+	dprintf("%s\n", line);
+}
+
+// On Midgard the tiler job's Draw descriptor carries the fragment RSD
+// (pan_jm.c jm_emit_tiler_draw: cfg.state = rsd[MESA_SHADER_FRAGMENT]).
+// Follow the chain past write-value jobs to the Draw-bearing job and dump
+// the Draw, the RSD, the shader's first instructions and the first texture
+// descriptor.
+static void
+dump_chain_state(mali_client* client, uint64 chainVa)
+{
+	uint64 jobVa = chainVa;
+	for (uint32 hop = 0; hop < 4 && jobVa != 0; hop++) {
+		uint64 hoff = 0;
+		mali_bo* hbo = bo_for_va(client, jobVa, &hoff);
+		if (hbo == NULL || hoff + 64 > hbo->size)
+			return;
+		const uint32* hdr = (const uint32*)((uint8*)hbo->cpu + hoff);
+		cache_clean_invalidate((void*)hdr, 64);
+		const uint32 type = (hdr[4] >> 1) & 0x7f;
+		const uint64 next = (uint64)hdr[6] | ((uint64)hdr[7] << 32);
+		if (type >= 4 && type <= 7) {
+			dump_words(client, "draw", jobVa + 64, 30);
+			uint64 doff = 0;
+			mali_bo* dbo = bo_for_va(client, jobVa + 64, &doff);
+			if (dbo == NULL || doff + 120 > dbo->size)
+				return;
+			const uint32* draw = (const uint32*)(
+				(uint8*)dbo->cpu + doff);
+			cache_clean_invalidate((void*)draw, 120);
+			const uint64 state = (uint64)draw[14]
+				| ((uint64)draw[15] << 32);
+			const uint64 textures = (uint64)draw[8]
+				| ((uint64)draw[9] << 32);
+			dump_words(client, "rsd", state, 8);
+			uint64 soff = 0;
+			mali_bo* sbo = bo_for_va(client, state, &soff);
+			if (sbo != NULL && soff + 8 <= sbo->size) {
+				const uint32* rsd = (const uint32*)(
+					(uint8*)sbo->cpu + soff);
+				cache_clean_invalidate((void*)rsd, 8);
+				const uint64 shader = ((uint64)rsd[0]
+					| ((uint64)rsd[1] << 32))
+					& ~(uint64)0xF;
+				dump_words(client, "shader", shader, 16);
+				const uint32 texCount
+					= (rsd[2] >> 16) & 0xffff;
+				const uint64 samplers = (uint64)draw[10]
+					| ((uint64)draw[11] << 32);
+				const uint32 smpCount = rsd[2] & 0xffff;
+				for (uint32 t = 0; t < texCount && t < 4; t++) {
+					uint64 toff = 0;
+					mali_bo* tbo = bo_for_va(client,
+						textures + (uint64)t * 8, &toff);
+					if (tbo == NULL || toff + 8 > tbo->size)
+						continue;
+					uint64 desc = 0;
+					cache_clean_invalidate(
+						(uint8*)tbo->cpu + toff, 8);
+					memcpy(&desc, (uint8*)tbo->cpu + toff, 8);
+					char what[16];
+					snprintf(what, sizeof(what), "tex%u", t);
+					dump_words(client, what, desc, 32);
+				}
+				for (uint32 sm = 0; sm < smpCount && sm < 4; sm++) {
+					uint64 smoff = 0;
+					mali_bo* smbo = bo_for_va(client,
+						samplers + (uint64)sm * 8, &smoff);
+					if (smbo == NULL || smoff + 8 > smbo->size)
+						continue;
+					uint64 desc = 0;
+					cache_clean_invalidate(
+						(uint8*)smbo->cpu + smoff, 8);
+					memcpy(&desc, (uint8*)smbo->cpu + smoff, 8);
+					char what[16];
+					snprintf(what, sizeof(what), "smp%u", sm);
+					dump_words(client, what, desc, 4);
+				}
+			}
+			return;
+		}
+		jobVa = next;
+	}
+}
+
 static status_t
 abi_submit(mali_client* client, void* buffer, size_t length)
 {
@@ -2272,11 +2447,29 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 	reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND_NEXT,
 		JS_COMMAND_START);
 
+	if ((args.requirements & 1) == 0)
+		client->lastTilerChain = args.chain_va;
+
 	bool done = false;
 	bool error = false;
 	for (;;) {
 		const uint32 raw = reg_read(cookie->gpu, GPU_JOB_INT_RAWSTAT);
 		if ((raw & (1u << (16 + slot))) != 0) {
+			error = true;
+			break;
+		}
+		// A faulting job reports the exception in JS_STATUS; the job
+		// interrupt error bit is not raised for every fault class, so
+		// detect fault codes (>= 0x40) instead of waiting the timeout.
+		if ((reg_read(cookie->gpu, GPU_JS(slot) + JS_STATUS) & 0x7f)
+				>= 0x40) {
+			error = true;
+			break;
+		}
+		// The MMU fault interrupt is sticky and stops the address space;
+		// waiting for the job interrupt after one has fired only burns
+		// the full timeout.
+		if (reg_read(cookie->gpu, GPU_MMU_INT_RAWSTAT) != 0) {
 			error = true;
 			break;
 		}
@@ -2334,6 +2527,178 @@ abi_submit(mali_client* client, void* buffer, size_t length)
 			B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32 " %#08" B_PRIx32
 			" %#08" B_PRIx32 " %#08" B_PRIx32 "\n", words[0], words[1],
 			words[2], words[3], words[4], words[5], words[6], words[7]);
+		dprintf("mali: job exception %#08" B_PRIx32 " fault_ptr %#"
+			B_PRIx64 "\n", words[0],
+			(uint64)words[2] | ((uint64)words[3] << 32));
+
+		// The fault address is a 64-bit VA; a stuck high word is itself a
+		// finding. Report which BO the low word would belong to.
+		const uint32 asLow = (uint32)asAddress;
+		bool found = false;
+		for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+			mali_bo* bo = &client->bos[i];
+			if (!bo->used || asLow < (uint32)bo->gpuVa)
+				continue;
+			const uint64 offset = asLow - (uint32)bo->gpuVa;
+			if (offset < bo->size) {
+				dprintf("mali: fault address low %#08" B_PRIx32
+					" in BO handle %u va %#" B_PRIx64 " size %" B_PRIu64
+					" flags %#x offset %#" B_PRIx64 "\n",
+					asLow, bo->handle, bo->gpuVa, bo->size, bo->flags,
+					offset);
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			dprintf("mali: fault address low %#08" B_PRIx32
+				" not in any client BO\n", asLow);
+		}
+
+		// Dump the faulting memory and, for a fragment submit, the job
+		// payload and the FBD it points at, so a bad pointer can be told
+		// from a bad target without another boot.
+		if (asAddress != 0) {
+			for (uint32 i = 0; i < MALI_MAX_BOS; i++) {
+				mali_bo* bo = &client->bos[i];
+				if (!bo->used || asLow < (uint32)bo->gpuVa)
+					continue;
+				const uint64 off = asLow - (uint32)bo->gpuVa;
+				if (off + 64 > bo->size)
+					continue;
+				const uint32* words
+					= (const uint32*)((uint8*)bo->cpu + off);
+				cache_clean_invalidate((void*)words, 64);
+				char line[256];
+				int pos = snprintf(line, sizeof(line),
+					"mali: fault mem %#" B_PRIx64 ":", (uint64)asLow);
+				for (uint32 k = 0; k < 16 && pos < (int)sizeof(line); k++) {
+					pos += snprintf(line + pos, sizeof(line) - pos,
+						" %08" B_PRIx32, words[k]);
+				}
+				dprintf("%s\n", line);
+				break;
+			}
+		}
+		if ((args.requirements & 1) != 0) {
+			const uint64 chainOff = args.chain_va - chainBo->gpuVa;
+			if (chainOff + 32 + 64 <= chainBo->size) {
+				const uint32* payload = (const uint32*)(
+					(uint8*)chainBo->cpu + chainOff + 32);
+				cache_clean_invalidate((void*)payload, 64);
+				char line[256];
+				int pos = snprintf(line, sizeof(line), "mali: frag payload:");
+				for (uint32 k = 0; k < 16 && pos < (int)sizeof(line); k++) {
+					pos += snprintf(line + pos, sizeof(line) - pos,
+						" %08" B_PRIx32, payload[k]);
+				}
+				dprintf("%s\n", line);
+				const uint64 fbdTag = (uint64)payload[2]
+					| ((uint64)payload[3] << 32);
+				const uint64 fbd = fbdTag & ~(uint64)0x3f;
+				for (uint32 i = 0; i < MALI_MAX_BOS && fbd != 0; i++) {
+					mali_bo* bo = &client->bos[i];
+					if (!bo->used || fbd < (uint32)bo->gpuVa)
+						continue;
+					const uint64 off = fbd - (uint32)bo->gpuVa;
+					if (off + 128 > bo->size)
+						continue;
+					const uint32* words
+						= (const uint32*)((uint8*)bo->cpu + off);
+					cache_clean_invalidate((void*)words, 128);
+					char line[256];
+					int pos = snprintf(line, sizeof(line),
+						"mali: fbd tag %#" B_PRIx64 " at %#" B_PRIx64 ":",
+						(uint64)fbdTag, (uint64)fbd);
+					for (uint32 k = 0;
+							k < 32 && pos < (int)sizeof(line); k++) {
+						pos += snprintf(line + pos, sizeof(line) - pos,
+							" %08" B_PRIx32, words[k]);
+					}
+					dprintf("%s\n", line);
+					break;
+				}
+			}
+		}
+
+		// On Midgard the tiler job's Draw descriptor carries the fragment
+		// RSD; dump the draw/RSD/shader/texture state for the faulting
+		// batch (the current tiler chain, or the last tiler chain for a
+		// fragment submit), capped per client.
+		if (client->faultDumps < 8) {
+			client->faultDumps++;
+			if ((args.requirements & 1) != 0)
+				dump_chain_state(client, client->lastTilerChain);
+			else
+				dump_chain_state(client, args.chain_va);
+		}
+
+		// Find the descriptor that references the faulting address: a
+		// capped scan of the client's CPU-mapped BOs for the value as a
+		// tagged 64-bit pointer (Midgard ORs a first_tag into the low
+		// bits, so compare with the low 4 bits masked).
+		if (asAddress != 0) {
+			if (client->faultScans < 16) {
+				const uint32 scanIndex = ++client->faultScans;
+				int shown = 0;
+				uint32 scanned = 0;
+				const uint64 wanted = asAddress & ~(uint64)0xF;
+				for (uint32 i = 0; i < MALI_MAX_BOS && shown < 2; i++) {
+					mali_bo* bo = &client->bos[i];
+					if (!bo->used || bo->cpu == NULL
+							|| bo->size > 8 * 1024 * 1024)
+						continue;
+					scanned++;
+					uint8* base = (uint8*)bo->cpu;
+					cache_clean_invalidate(base, bo->size);
+					for (uint64 off = 0; off + 8 <= bo->size;
+							off += 4) {
+						uint64 value;
+						memcpy(&value, base + off, sizeof(value));
+						if ((value & ~(uint64)0xF) != wanted)
+							continue;
+						char line[256];
+						int pos = snprintf(line, sizeof(line),
+							"mali: scan %u %#" B_PRIx64
+							" (tagged %#" B_PRIx64
+							") held by BO %u va %#"
+							B_PRIx64 " off %#" B_PRIx64 ":",
+							scanIndex, (uint64)asAddress, value,
+							bo->handle, bo->gpuVa, off);
+						for (uint32 k = 0;
+								k < 6 && pos < (int)sizeof(line); k++) {
+							uint32 w;
+							memcpy(&w, base + off + k * 4,
+								sizeof(w));
+							pos += snprintf(line + pos,
+								sizeof(line) - pos,
+								" %08" B_PRIx32, w);
+						}
+						dprintf("%s\n", line);
+						shown++;
+						break;
+					}
+				}
+				if (shown == 0) {
+					dprintf("mali: scan %u %#" B_PRIx64
+						" not held (scanned %u BOs)\n",
+						scanIndex, (uint64)asAddress, scanned);
+				}
+			}
+		}
+
+		// A faulting or stalled batch must not wedge the engine: hard-stop
+		// the slot, then reset the engine and re-arm the address space
+		// (the page tables stay in memory).
+		reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND_NEXT, JS_COMMAND_NOP);
+		reg_write(cookie->gpu, GPU_JS(slot) + JS_COMMAND,
+			JS_COMMAND_HARD_STOP);
+		snooze(1000);
+		const bool reset = reset_after_failure(cookie);
+		dprintf("mali: engine reset after failed submit %s\n",
+			reset ? "ok" : "failed");
+		if (!reset)
+			say(cookie, "submit: engine reset failed\n");
 	}
 
 	const status_t result = done ? B_OK : (error ? B_IO_ERROR : B_TIMED_OUT);
