@@ -360,4 +360,7 @@ RemotePackageRepository HaikuPorts
 	zstd
 	:
 	# debuginfo packages
+	:
+	# URL layout
+	plain
 	;

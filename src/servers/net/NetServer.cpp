@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <map>
+#include <set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
@@ -61,6 +62,16 @@ using namespace BNetworkKit;
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
 
 
+static std::string
+join_key(const char* device, const char* name)
+{
+	std::string key(device != NULL ? device : "");
+	key += '\n';
+	key += name != NULL ? name : "";
+	return key;
+}
+
+
 class NetServer : public BServer {
 public:
 								NetServer(status_t& status);
@@ -93,6 +104,7 @@ private:
 			void				_BringUpInterfaces();
 			void				_StartServices();
 			status_t			_HandleDeviceMonitor(BMessage* message);
+			status_t			_RestoreStaticRoutes(const char* name);
 
 			status_t			_AutoJoinNetwork(const BMessage& message);
 			status_t			_JoinNetwork(const BMessage& message,
@@ -110,6 +122,7 @@ private:
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
 			std::map<std::string, BMessage> fPendingJoins;
+			std::set<std::string> fCanceledJoins;
 };
 
 
@@ -152,6 +165,7 @@ NetServer::NetServer(status_t& error)
 NetServer::~NetServer()
 {
 	BPrivate::BPathMonitor::StopWatching("/dev/net", this);
+	BNetworkRoster::Default().StopWatching(this);
 }
 
 
@@ -164,6 +178,8 @@ NetServer::ReadyToRun()
 
 	BPrivate::BPathMonitor::StartWatching("/dev/net",
 		B_WATCH_FILES_ONLY | B_WATCH_RECURSIVELY, this);
+	BNetworkRoster::Default().StartWatching(this,
+		B_WATCH_NETWORK_INTERFACE_CHANGES);
 }
 
 
@@ -251,6 +267,34 @@ NetServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgWPAJoinNetworkReply:
+		{
+			status_t status;
+			if (message->FindInt32("status", &status) != B_OK)
+				break;
+
+			const char* device = message->GetString("device", NULL);
+			const char* name = message->GetString("name", NULL);
+			bool automatic = message->GetBool("automatic", false);
+			if (device == NULL || name == NULL || name[0] == '\0')
+				break;
+
+			// B_CANCELED means the user dismissed the password dialog.
+			// B_NOT_ALLOWED is used for an automatic join that has no usable
+			// credentials; retrying it would only produce the same failure.
+			if (status == B_CANCELED
+				|| (automatic && status == B_NOT_ALLOWED)) {
+				fCanceledJoins.insert(join_key(device, name));
+				syslog(LOG_INFO, "net_server: auto join of \"%s\" on %s "
+					"disabled until a user join\n", name, device);
+			} else if (!automatic && status == B_OK) {
+				fCanceledJoins.erase(join_key(device, name));
+				syslog(LOG_INFO, "net_server: auto join of \"%s\" on %s "
+					"re-enabled after user join\n", name, device);
+			}
+			break;
+		}
+
 		case kMsgCountPersistentNetworks:
 		{
 			BMessage reply(B_REPLY);
@@ -307,6 +351,27 @@ NetServer::MessageReceived(BMessage* message)
 			BHandler* handler = fServices.Target(NULL);
 			if (handler != NULL)
 				handler->MessageReceived(message);
+			break;
+		}
+
+		case B_NETWORK_MONITOR:
+		{
+			int32 opcode;
+			if (message->FindInt32("opcode", &opcode) != B_OK
+				|| opcode != B_NETWORK_INTERFACE_CHANGED)
+				break;
+
+			const char* name = NULL;
+			if (message->FindString("interface", &name) != B_OK
+				|| name == NULL)
+				break;
+
+			int32 oldFlags = 0;
+			int32 newFlags = 0;
+			message->FindInt32("old flags", &oldFlags);
+			message->FindInt32("new flags", &newFlags);
+			if ((oldFlags & IFF_UP) == 0 && (newFlags & IFF_UP) != 0)
+				_RestoreStaticRoutes(name);
 			break;
 		}
 
@@ -932,6 +997,46 @@ NetServer::_StartServices()
 
 
 status_t
+NetServer::_RestoreStaticRoutes(const char* name)
+{
+	BMessage interface;
+	if (fSettings.GetInterface(name, interface) != B_OK)
+		return B_NAME_NOT_FOUND;
+
+	bool disabled = false;
+	if (interface.FindBool("disabled", &disabled) == B_OK && disabled)
+		return B_OK;
+
+	BNetworkInterface nic(name);
+	if (!nic.Exists() || (nic.Flags() & IFF_UP) == 0)
+		return B_OK;
+
+	BMessage addressMessage;
+	for (int32 index = 0; interface.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		if (addressSettings.IsAutoConfigure()
+			|| addressSettings.Gateway().IsEmpty())
+			continue;
+
+		BNetworkAddress current;
+		if (nic.GetDefaultGateway(addressSettings.Family(), current) == B_OK
+			&& current == addressSettings.Gateway())
+			continue;
+
+		nic.RemoveDefaultRoute(addressSettings.Family());
+		status_t status = nic.AddDefaultRoute(addressSettings.Gateway());
+		if (status != B_OK) {
+			fprintf(stderr, "%s: Could not restore route for %s: %s\n",
+				Name(), name, strerror(status));
+		}
+	}
+
+	return B_OK;
+}
+
+
+status_t
 NetServer::_HandleDeviceMonitor(BMessage* message)
 {
 	int32 opcode;
@@ -999,6 +1104,13 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		}
 
 		if (status == B_OK) {
+			if (fCanceledJoins.find(join_key(name, network.name))
+					!= fCanceledJoins.end()) {
+				printf("auto join network \"%s\" skipped after cancel\n",
+					network.name);
+				continue;
+			}
+
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
 			printf("auto join network \"%s\": %s\n", network.name,
@@ -1146,10 +1258,12 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 		status = join.AddUInt32("authentication", network.authentication_mode);
 	if (status == B_OK && password != NULL)
 		status = join.AddString("password", password);
+	if (status == B_OK && message.what == kMsgAutoJoinNetwork)
+		status = join.AddBool("automatic", true);
 	if (status != B_OK)
 		return status;
 
-	status = wpaSupplicant.SendMessage(&join);
+	status = wpaSupplicant.SendMessage(&join, this);
 	if (status != B_OK)
 		return status;
 

@@ -493,6 +493,8 @@ frame_buffer_console_init_post_vm(kernel_args* args)
 	if (!args->frame_buffer.enabled)
 		return B_OK;
 
+	// Not the default B_UNCACHED_MEMORY: console_blit() and console_clear()
+	// use memmove() and memset(), which fault on arm64 Device memory.
 	void* frameBuffer;
 	sConsole.area = map_physical_memory("frame buffer",
 		args->frame_buffer.physical_buffer.start,
